@@ -1088,28 +1088,44 @@ def _format_when_text(occur_dt) -> str:
 
 
 # 作息/休息日陈述: "每周二 周五休息" "我周日不上班" 说的是安排, 不是让 AI 提醒。
-_SCHEDULE_STATEMENT = re.compile(r"(休息|上班|下班|放假|调休|值班|轮休|倒班|不上班)")
+# 整句(分句)只由日期词 + 作息词组成才算; "明天上班记得带工牌" 仍是提醒请求。
+_SCHEDULE_CLAUSE = re.compile(
+    r"[我你他她]?(?:每|这|下|本)?(?:周|星期|礼拜|天|号|日|末|今|明|后|"
+    r"[一二三四五六七日天\d]|[、,， 和跟及还有])*"
+    r"(?:都|也|就|一般|基本|是|要|会)*(?:不上班|休息|上班|放假|调休|值班|轮休|倒班)"
+    r"(?:的|了|哦|呢|啦|呀|噢|喔|嘛|~|～|\.|。|!|！)*"
+)
+_CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n]+")
+# A clock or an offset: what "每天几点提醒你" asks for.
+_CLOCK_OR_OFFSET = re.compile(
+    r"\d{1,2}\s*[点时]|[一二三四五六七八九十百两半\d]{1,4}\s*(?:个)?\s*(?:秒|分钟|小时|钟头)"
+)
 
 
-_CLOCK = re.compile(r"\d{1,2}\s*[点时]")
+def strip_schedule_clauses(message: str) -> str:
+    """The message without clauses that only state a rest/work schedule.
+
+    "早上7点，周二周五休息" keeps "早上7点": parsed whole, the rest days moved
+    the reminder to a Sunday 21:00 (the 2026-11-16 class of error).
+    """
+    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(message)]
+    return "，".join(c for c in clauses if c and not _SCHEDULE_CLAUSE.fullmatch(c))
 
 
 def is_schedule_statement(message: str) -> bool:
-    """A rest/work schedule stated without reminder wording or a clock time.
+    """A message that only states a rest/work schedule.
 
     2026-11-16: "每周二 周五休息" arrived after the user had asked for a daily
-    reminder and was created as its own weekly reminder at 21:49. A message
-    with a clock ("早上7点，周二周五休息") still carries the time asked for.
+    reminder and was created as its own weekly reminder at 21:49.
     """
+    return bool(message.strip()) and not strip_schedule_clauses(message)
+
+
+def has_clock_or_offset(message: str) -> bool:
     from app.services.time_domain.parser import normalize_clock_words
     from app.services.time_domain.reminders import colon_clock_to_words
 
-    msg = message.strip()
-    return (
-        bool(_SCHEDULE_STATEMENT.search(msg))
-        and not any(cue in msg for cue in REMINDER_ACTION_CUES)
-        and not _CLOCK.search(colon_clock_to_words(normalize_clock_words(msg)))
-    )
+    return bool(_CLOCK_OR_OFFSET.search(colon_clock_to_words(normalize_clock_words(message))))
 
 
 # Replies that tell the user a reminder is set ("到点就喊你", "给你记上啦").

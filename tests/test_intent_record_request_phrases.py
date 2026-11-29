@@ -267,3 +267,21 @@ def test_intent_prompt_distinguishes_invitation_from_schedule_query():
         "计划查询的邀请 disambiguation 必须显式说邀请归'日常交流', 不然 LLM "
         "知道'不归这里'但不知道该归哪里"
     )
+
+
+def test_reminder_requests_that_mention_work_are_not_schedule_statements():
+    from app.services.chat.intent_handlers import (
+        classify_record_request_action, has_clock_or_offset, is_schedule_statement,
+        strip_schedule_clauses,
+    )
+
+    for msg in ("明天上班记得带工牌", "周五下班记得买菜", "每周一上班前记得交周报",
+                "下周一上班别忘了带合同", "明天放假记得叫醒我"):
+        assert not is_schedule_statement(msg), msg
+        assert classify_record_request_action(msg) == "reminder", msg
+    for msg in ("我周日不上班", "周末休息", "每周二、周五都休息哦"):
+        assert is_schedule_statement(msg), msg
+    assert not is_schedule_statement("  ")
+    assert strip_schedule_clauses("早上7点，周二周五休息") == "早上7点"
+    assert has_clock_or_offset("7:00") and has_clock_or_offset("半小时后")
+    assert has_clock_or_offset("早上七点") and not has_clock_or_offset("明天去看电影")

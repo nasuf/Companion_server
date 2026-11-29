@@ -7,8 +7,12 @@ import re
 
 _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
-# 7:00 / 07：30. Only a whole clock: not part of a ratio, score or longer number.
-_COLON_CLOCK = re.compile(r"(?<![\d:：])([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])")
+# 7:00 / 07：30. Only a whole clock in a time context: at the start, after a
+# separator, or after a day/period word. "比分2:10" "视频1:30长" stay text.
+_COLON_CLOCK = re.compile(
+    r"(?:^|(?<=[\s，,。、；;！!？?到在是改晚早上午中夜里晨间天号日一二三四五六末]))"
+    r"([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])"
+)
 
 
 def colon_clock_to_words(text: str) -> str:

@@ -1078,7 +1078,9 @@ def test_colon_clock_is_read_only_as_a_whole_clock():
 
     assert colon_clock_to_words("7:00") == "7点00分"
     assert colon_clock_to_words("明天 18：05 提醒我") == "明天 18点05分 提醒我"
-    for text in ("比分3:2", "12:345", "25:00", "1:30:00"):
+    assert colon_clock_to_words("晚上9:30") == "晚上9点30分"
+    assert colon_clock_to_words("改到3:30") == "改到3点30分"
+    for text in ("比分3:2", "12:345", "25:00", "1:30:00", "比分2:10", "视频1:30长"):
         assert colon_clock_to_words(text) == text
 
 
@@ -1138,3 +1140,49 @@ async def test_pending_set_reminder_roundtrip_keeps_the_miss_count():
                                   recurrence="daily", misses=2)
         loaded = await load_pending_action("conv-1")
     assert loaded["misses"] == 2 and loaded["recurrence"] == "daily"
+
+
+@pytest.mark.asyncio
+async def test_pending_set_reminder_reads_the_clock_beside_a_rest_day_and_skips_later_chat():
+    """评审: "早上7点，周二周五休息" 整句解析成周日 21:00; 反问两条后的
+    "明天去看电影" 被当成回答建出每天 00:00 的提醒。"""
+    from app.services.chat.preflight import resolve_pending_deletion
+    from app.services.reminder import scheduling as sch_mod
+
+    created, saved = [], []
+    state = {"misses": 0}
+
+    async def _load(*_args, **_kw):
+        pending = {"action": "set_reminder", "summary": "每天提醒我喝水",
+                   "candidates": [], "new_time": None, "recurrence": "daily"}
+        if state["misses"]:
+            pending["misses"] = state["misses"]
+        return pending
+
+    async def _save(conv_id, **kwargs):
+        saved.append(kwargs)
+
+    async def _create(**kwargs):
+        created.append(kwargs)
+        return "mem-new"
+
+    with (
+        patch("app.services.chat.preflight.load_pending_action", side_effect=_load),
+        patch("app.services.chat.preflight.clear_pending_deletion", new_callable=AsyncMock),
+        patch("app.services.memory.interaction.deletion.save_pending_action", side_effect=_save),
+        patch.object(sch_mod, "create_user_reminder", side_effect=_create),
+        patch("app.services.workspace.workspaces.get_active_workspace",
+              new_callable=AsyncMock, return_value=SimpleNamespace(id="ws-1", agentId="agent-A")),
+    ):
+        state["misses"] = 1
+        chat = _make_preflight_ctx()
+        chat.response_diagnostics = {}
+        assert [e async for e in resolve_pending_deletion("明天去看电影", chat)] == []
+        assert created == [] and chat.stopped is False and saved[-1]["misses"] == 2
+
+        state["misses"] = 0
+        ctx = _make_preflight_ctx()
+        [e async for e in resolve_pending_deletion("早上7点，周二周五休息", ctx)]
+    assert len(created) == 1 and ctx.stopped is True
+    local = created[0]["occur_time"].astimezone(timezone(timedelta(hours=8)))
+    assert (local.hour, local.minute) == (7, 0)

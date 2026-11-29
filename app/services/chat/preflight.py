@@ -883,8 +883,12 @@ async def _handle_pending_set_reminder(
     else:
         parse_now = statement_end = None
         anchor_source = "unknown"
+    from app.services.chat.intent_handlers import has_clock_or_offset, strip_schedule_clauses
+
+    # "早上7点，周二周五休息": the rest days are not part of the time asked for.
+    answer = strip_schedule_clauses(user_message)
     resolution = resolve_confirmation_time(
-        user_message, statement_at=parse_now, statement_end_at=statement_end,
+        answer, statement_at=parse_now, statement_end_at=statement_end,
         now=processing_now, recurrence=recurrence,
     )
     occur_time = resolution.occur_time
@@ -901,15 +905,17 @@ async def _handle_pending_set_reminder(
     }
     if ctx.response_diagnostics is not None:
         ctx.response_diagnostics["reminder_confirmation_time"] = time_diagnostics
-    from app.services.chat.intent_handlers import is_schedule_statement
-
-    # A stated rest day carries a weekday but is not the time being asked for.
-    has_any_time_expr = resolution.has_expression and not is_schedule_statement(user_message)
+    prior_misses = int(pending.get("misses") or 0)
+    # The message right after the ask-back answers it. Later ones only do when
+    # they name a clock or an offset: "明天去看电影" two messages on is chat.
+    has_any_time_expr = resolution.has_expression and bool(answer) and (
+        prior_misses == 0 or has_clock_or_offset(answer)
+    )
     if not has_any_time_expr:
         # 2026-11-16: "记性不好会忘记" (sent a second before the ask-back) dropped
         # the pending reminder, so the "7:00" that followed set nothing while the
         # reply promised "到点就喊你". Keep it for a couple of unrelated messages.
-        misses = int(pending.get("misses") or 0) + 1
+        misses = prior_misses + 1
         kept = misses < PENDING_REMINDER_MAX_MISSES
         if kept:
             from app.services.memory.interaction.deletion import save_pending_action
