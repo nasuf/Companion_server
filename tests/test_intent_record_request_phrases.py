@@ -283,5 +283,8 @@ def test_reminder_requests_that_mention_work_are_not_schedule_statements():
         assert is_schedule_statement(msg), msg
     assert not is_schedule_statement("  ")
     assert strip_schedule_clauses("早上7点，周二周五休息") == "早上7点"
+    assert strip_schedule_clauses("7:00 周二周五休息") == "7:00"
+    assert strip_schedule_clauses("早上7点、周末休息") == "早上7点"
+    assert strip_schedule_clauses("明天上班，提醒我", keep_days=True) == "明天，提醒我"
     assert has_clock_or_offset("7:00") and has_clock_or_offset("半小时后")
     assert has_clock_or_offset("早上七点") and not has_clock_or_offset("明天去看电影")

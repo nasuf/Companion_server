@@ -1088,28 +1088,30 @@ def _format_when_text(occur_dt) -> str:
 
 
 # 作息/休息日陈述: "每周二 周五休息" "我周日不上班" 说的是安排, 不是让 AI 提醒。
-# 整句(分句)只由日期词 + 作息词组成才算; "明天上班记得带工牌" 仍是提醒请求。
-_SCHEDULE_CLAUSE = re.compile(
-    r"[我你他她]?(?:每|这|下|本)?(?:周|星期|礼拜|天|号|日|末|今|明|后|"
-    r"[一二三四五六七日天\d]|[、,， 和跟及还有])*"
+# 一段日期词 + 作息词才算; "明天上班记得带工牌" 去掉 "明天上班" 后还剩提醒请求。
+_SCHEDULE_SPAN = re.compile(
+    r"[我你他她]?(?:(?:每|这|下|本|大)?(?:周|星期|礼拜|今|明|后)?"
+    r"[一二三四五六七日天末]|(?:周|星期|礼拜)\d|[、,， 和跟及还有])*"
     r"(?:都|也|就|一般|基本|是|要|会)*(?:不上班|休息|上班|放假|调休|值班|轮休|倒班)"
     r"(?:的|了|哦|呢|啦|呀|噢|喔|嘛|~|～|\.|。|!|！)*"
 )
-_CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n]+")
+_KEPT_DAYS = re.compile(r"大后天|后天|明天|今天")
 # A clock or an offset: what "每天几点提醒你" asks for.
 _CLOCK_OR_OFFSET = re.compile(
     r"\d{1,2}\s*[点时]|[一二三四五六七八九十百两半\d]{1,4}\s*(?:个)?\s*(?:秒|分钟|小时|钟头)"
 )
 
 
-def strip_schedule_clauses(message: str) -> str:
-    """The message without clauses that only state a rest/work schedule.
+def strip_schedule_clauses(message: str, *, keep_days: bool = False) -> str:
+    """The message without the parts that only state a rest/work schedule.
 
-    "早上7点，周二周五休息" keeps "早上7点": parsed whole, the rest days moved
-    the reminder to a Sunday 21:00 (the 2026-11-16 class of error).
+    "早上7点 周二周五休息" keeps "早上7点": parsed whole, the rest days moved the
+    reminder to a Sunday 21:00 (the 2026-11-16 class of error). With keep_days,
+    "明天上班，提醒我" keeps its "明天".
     """
-    clauses = [c.strip() for c in _CLAUSE_SPLIT.split(message)]
-    return "，".join(c for c in clauses if c and not _SCHEDULE_CLAUSE.fullmatch(c))
+    def drop(m):
+        return " ".join(_KEPT_DAYS.findall(m[0])) if keep_days else " "
+    return _SCHEDULE_SPAN.sub(drop, message).strip(" ，,、。；;！!？?\n")
 
 
 def is_schedule_statement(message: str) -> bool:

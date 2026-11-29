@@ -7,12 +7,10 @@ import re
 
 _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
-# 7:00 / 07：30. Only a whole clock in a time context: at the start, after a
-# separator, or after a day/period word. "比分2:10" "视频1:30长" stay text.
-_COLON_CLOCK = re.compile(
-    r"(?:^|(?<=[\s，,。、；;！!？?到在是改晚早上午中夜里晨间天号日一二三四五六末]))"
-    r"([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])"
-)
+# 7:00 / 07：30. Only a whole clock: not part of a ratio, score or longer
+# number, and not right after a score / duration / position word.
+_COLON_CLOCK = re.compile(r"(?<![\d:：])([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])")
+_NOT_A_CLOCK_BEFORE = re.compile(r"(比分|比|赔率|视频|时长|进度|位置|第)[是为了的在到]?\s*$")
 
 
 def colon_clock_to_words(text: str) -> str:
@@ -21,7 +19,11 @@ def colon_clock_to_words(text: str) -> str:
     2026-11-16: asked "每天几点提醒你", the user answered "7:00"; it parsed as no
     time at all, the pending reminder was dropped and never created.
     """
-    return _COLON_CLOCK.sub(lambda m: f"{int(m[1])}点{m[2]}分", text)
+    def word(m):
+        if _NOT_A_CLOCK_BEFORE.search(text[max(0, m.start() - 4):m.start()]):
+            return m[0]
+        return f"{int(m[1])}点{m[2]}分"
+    return _COLON_CLOCK.sub(word, text)
 
 
 def _clock_only(query, text: str) -> bool:

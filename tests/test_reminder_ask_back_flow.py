@@ -390,8 +390,8 @@ async def test_pending_update_reminder_content_accepts_raw_text_after_single_cho
 
 @pytest.mark.asyncio
 async def test_pending_set_reminder_branch_fuzzy_no_reask():
-    """分支 3: 用户又给模糊时间 ("过会儿吧") → parse 出表达但非 future →
-    清 pending + 提示放弃 (不无限反问 loop)."""
+    """分支 3: 用户给了钟点但解析不出未来时刻 → 清 pending + 提示放弃
+    (不无限反问 loop). 不带钟点的 "过会儿再说吧" 算一次 miss, 见上面的测试."""
     from app.services.chat.preflight import resolve_pending_deletion
 
     ctx = _make_preflight_ctx()
@@ -426,7 +426,7 @@ async def test_pending_set_reminder_branch_fuzzy_no_reask():
         patch("app.services.schedule_domain.time_parser.parse_loose_offset", return_value=None),
     ):
         events = []
-        async for evt in resolve_pending_deletion("过会儿再说吧", ctx):
+        async for evt in resolve_pending_deletion("等三点再说吧", ctx):
             events.append(evt)
 
     assert cleared == ["c1"], "模糊时间也必须清 pending (防无限 loop)"
@@ -1078,9 +1078,12 @@ def test_colon_clock_is_read_only_as_a_whole_clock():
 
     assert colon_clock_to_words("7:00") == "7点00分"
     assert colon_clock_to_words("明天 18：05 提醒我") == "明天 18点05分 提醒我"
-    assert colon_clock_to_words("晚上9:30") == "晚上9点30分"
-    assert colon_clock_to_words("改到3:30") == "改到3点30分"
-    for text in ("比分3:2", "12:345", "25:00", "1:30:00", "比分2:10", "视频1:30长"):
+    for text, clock in (("晚上9:30", "晚上9点30分"), ("改到3:30", "改到3点30分"),
+                        ("就7:30吧", "就7点30分吧"), ("明天的7:30", "明天的7点30分"),
+                        ("（7:30）", "（7点30分）"), ("我7:30起床", "我7点30分起床")):
+        assert colon_clock_to_words(text) == clock
+    for text in ("比分3:2", "12:345", "25:00", "1:30:00", "比分2:10", "比分是2:10",
+                 "视频1:30长", "在第1:30的位置"):
         assert colon_clock_to_words(text) == text
 
 
@@ -1180,9 +1183,18 @@ async def test_pending_set_reminder_reads_the_clock_beside_a_rest_day_and_skips_
         assert [e async for e in resolve_pending_deletion("明天去看电影", chat)] == []
         assert created == [] and chat.stopped is False and saved[-1]["misses"] == 2
 
+        # A day alone parses to 00:00; it is not the clock the ask-back asked for.
         state["misses"] = 0
-        ctx = _make_preflight_ctx()
-        [e async for e in resolve_pending_deletion("早上7点，周二周五休息", ctx)]
-    assert len(created) == 1 and ctx.stopped is True
-    local = created[0]["occur_time"].astimezone(timezone(timedelta(hours=8)))
-    assert (local.hour, local.minute) == (7, 0)
+        day = _make_preflight_ctx()
+        day.response_diagnostics = {}
+        assert [e async for e in resolve_pending_deletion("明天", day)] == []
+        assert created == [] and day.response_diagnostics["reminder_pending"]["status"] == "awaiting_time"
+
+        for answer in ("早上7点，周二周五休息", "7:00 周二周五休息", "早上7点周二周五休息"):
+            ctx = _make_preflight_ctx()
+            [e async for e in resolve_pending_deletion(answer, ctx)]
+            assert ctx.stopped is True, answer
+    assert len(created) == 3
+    for call in created:
+        local = call["occur_time"].astimezone(timezone(timedelta(hours=8)))
+        assert (local.hour, local.minute) == (7, 0)

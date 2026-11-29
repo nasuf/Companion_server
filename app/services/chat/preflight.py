@@ -806,10 +806,10 @@ async def _handle_pending_set_reminder(
     4 分支:
     1. 取消语义 (_is_cancel_reminder 命中) → 清 pending + 友好放弃 + stop
     2. parse 出 future 时间 → 用 pending.summary + 新时间落库 + 确认 + stop
-    3. parse 出非 future 时间 (含过去时刻 / 模糊词只解出当前) → 清 pending +
-       提示"先不记" + stop. 防无限反问 loop.
-    4. 完全没时间表达 (用户在聊别的) → 清 pending + 不阻塞主流程 (不 stop,
-       让 user_message 走正常意图识别 + 回复)
+    3. 有钟点/时长但 parse 不出 future 时间 → 清 pending + 提示"先不记" + stop.
+       防无限反问 loop.
+    4. 没有钟点/时长 (在聊别的, 或只说了 "明天") → 不阻塞主流程; pending 保留,
+       第 PENDING_REMINDER_MAX_MISSES 条仍没有才清掉
     """
     from app.services.chat.intent_handlers import (
         classify_cancel_intent,
@@ -886,7 +886,7 @@ async def _handle_pending_set_reminder(
     from app.services.chat.intent_handlers import has_clock_or_offset, strip_schedule_clauses
 
     # "早上7点，周二周五休息": the rest days are not part of the time asked for.
-    answer = strip_schedule_clauses(user_message)
+    answer = strip_schedule_clauses(user_message, keep_days=True)
     resolution = resolve_confirmation_time(
         answer, statement_at=parse_now, statement_end_at=statement_end,
         now=processing_now, recurrence=recurrence,
@@ -906,11 +906,9 @@ async def _handle_pending_set_reminder(
     if ctx.response_diagnostics is not None:
         ctx.response_diagnostics["reminder_confirmation_time"] = time_diagnostics
     prior_misses = int(pending.get("misses") or 0)
-    # The message right after the ask-back answers it. Later ones only do when
-    # they name a clock or an offset: "明天去看电影" two messages on is chat.
-    has_any_time_expr = resolution.has_expression and bool(answer) and (
-        prior_misses == 0 or has_clock_or_offset(answer)
-    )
+    # The ask-back asked for a clock. A day alone ("明天", "明天去看电影")
+    # parses to 00:00, so it is not an answer; the main reply asks again.
+    has_any_time_expr = resolution.has_expression and has_clock_or_offset(answer)
     if not has_any_time_expr:
         # 2026-11-16: "记性不好会忘记" (sent a second before the ask-back) dropped
         # the pending reminder, so the "7:00" that followed set nothing while the
