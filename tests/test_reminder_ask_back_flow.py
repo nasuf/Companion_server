@@ -162,22 +162,27 @@ async def test_pending_set_reminder_branch_cancel():
 
 
 @pytest.mark.asyncio
-async def test_pending_set_reminder_branch_no_time_clears_and_skips():
-    """分支 4: 用户答非所问 (聊别的, 没时间表达) → 清 pending + 不阻塞主流程
-    (ctx.stopped 保持 False, 不发 reply)."""
-    from app.services.chat.preflight import resolve_pending_deletion
-    from app.services.memory.interaction import deletion as del_mod
+async def test_pending_set_reminder_branch_no_time_keeps_pending_then_gives_up():
+    """分支 4: 答非所问不阻塞主流程; pending 保留到第 3 条无关消息才放弃.
 
-    ctx = _make_preflight_ctx()
-    cleared = []
+    2026-11-16 生产: "记性不好会忘记" 清掉了 pending, 随后的 "7:00" 没建提醒,
+    主回复却说 "到点就喊你"。
+    """
+    from app.services.chat.preflight import PENDING_REMINDER_MAX_MISSES, resolve_pending_deletion
+
+    saved, cleared = [], []
+    state = {"misses": 0}
 
     async def _load(*_args, **_kw):
-        return {
-            "action": "set_reminder",
-            "summary": "提醒我喝水",
-            "candidates": [],
-            "new_time": None,
-        }
+        pending = {"action": "set_reminder", "summary": "提醒我喝水",
+                   "candidates": [], "new_time": None, "recurrence": "daily"}
+        if state["misses"]:
+            pending["misses"] = state["misses"]
+        return pending
+
+    async def _save(conv_id, **kwargs):
+        saved.append(kwargs)
+        state["misses"] = kwargs["misses"]
 
     async def _clear(conv_id):
         cleared.append(conv_id)
@@ -185,17 +190,59 @@ async def test_pending_set_reminder_branch_no_time_clears_and_skips():
     with (
         patch("app.services.chat.preflight.load_pending_action", side_effect=_load),
         patch("app.services.chat.preflight.clear_pending_deletion", side_effect=_clear),
+        patch("app.services.memory.interaction.deletion.save_pending_action", side_effect=_save),
     ):
-        events = []
-        # 用纯感叹/问候, 不含任何时间词 ("今天/明天/分钟/点" 等都会触发 parser)
-        async for evt in resolve_pending_deletion("你最近怎么样啊", ctx):
-            events.append(evt)
+        for n in range(1, PENDING_REMINDER_MAX_MISSES + 1):
+            ctx = _make_preflight_ctx()
+            ctx.response_diagnostics = {}
+            events = [e async for e in resolve_pending_deletion("你最近怎么样啊", ctx)]
+            assert events == [] and ctx.stopped is False, "答非所问不发回复、不阻塞主流程"
+            status = ctx.response_diagnostics["reminder_pending"]["status"]
+            if n < PENDING_REMINDER_MAX_MISSES:
+                assert status == "awaiting_time" and not cleared
+                assert saved[-1]["summary"] == "提醒我喝水" and saved[-1]["recurrence"] == "daily"
+            else:
+                assert status == "dropped" and cleared == ["c1"]
+    assert [s["misses"] for s in saved] == list(range(1, PENDING_REMINDER_MAX_MISSES))
 
-    assert cleared == ["c1"], "答非所问也必须清 pending (防滞留)"
-    assert ctx.stopped is False, (
-        "答非所问不该 stop — 让用户消息走正常 orchestrator 主流程"
-    )
-    assert events == [], "答非所问不发任何 reply"
+
+@pytest.mark.asyncio
+async def test_pending_set_reminder_accepts_a_colon_clock_and_ignores_a_rest_day():
+    """'7:00' 是对 '每天几点' 的回答; '每周二 周五休息' 不是提醒时间。"""
+    from app.services.chat.preflight import resolve_pending_deletion
+    from app.services.reminder import scheduling as sch_mod
+
+    created = []
+
+    async def _load(*_args, **_kw):
+        return {"action": "set_reminder", "summary": "你要每天提醒我和你聊天哦",
+                "candidates": [], "new_time": None, "recurrence": "daily"}
+
+    async def _create(**kwargs):
+        created.append(kwargs)
+        return "mem-new"
+
+    with (
+        patch("app.services.chat.preflight.load_pending_action", side_effect=_load),
+        patch("app.services.chat.preflight.clear_pending_deletion", new_callable=AsyncMock),
+        patch("app.services.memory.interaction.deletion.save_pending_action", new_callable=AsyncMock),
+        patch.object(sch_mod, "create_user_reminder", side_effect=_create),
+        patch("app.services.workspace.workspaces.get_active_workspace",
+              new_callable=AsyncMock, return_value=SimpleNamespace(id="ws-1", agentId="agent-A")),
+    ):
+        rest = _make_preflight_ctx()
+        rest.response_diagnostics = {}
+        assert [e async for e in resolve_pending_deletion("每周二 周五休息", rest)] == []
+        assert created == [] and rest.stopped is False
+        assert rest.response_diagnostics["reminder_pending"]["status"] == "awaiting_time"
+
+        ctx = _make_preflight_ctx()
+        [e async for e in resolve_pending_deletion("7:00", ctx)]
+    assert len(created) == 1 and ctx.stopped is True
+    call = created[0]
+    assert call["recurrence"] == "daily" and "每天提醒我和你聊天" in call["summary"]
+    local = call["occur_time"].astimezone(timezone(timedelta(hours=8)))
+    assert (local.hour, local.minute) == (7, 0)
 
 
 @pytest.mark.asyncio
@@ -1004,3 +1051,90 @@ async def test_detect_deletion_intent_rejects_negative_or_unsure(payload):
         patch.object(del_mod, "invoke_structured", side_effect=_invoke),
     ):
         assert await del_mod.detect_deletion_intent("这个别记了") is None
+
+
+@pytest.mark.asyncio
+async def test_main_prompt_says_a_pending_reminder_is_not_set():
+    """Without this the reply promised "到点就喊你" for a reminder that did not exist."""
+    from app.services.chat import prompt_builder
+
+    async def _prompt(key):
+        from app.services.prompting.registry import PROMPT_DEFINITION_MAP
+        return PROMPT_DEFINITION_MAP[key].default_text
+
+    with patch.object(prompt_builder, "_get_optional_prompt", side_effect=_prompt):
+        waiting = await prompt_builder._build_reminder_pending_section(
+            {"status": "awaiting_time", "summary": "你要每天提醒我和你聊天哦"})
+        dropped = await prompt_builder._build_reminder_pending_section(
+            {"status": "dropped", "summary": "x"})
+    assert waiting.prompt_key == "chat.reminder_pending"
+    assert "你要每天提醒我和你聊天哦" in waiting.body and "还没有设上" in waiting.body
+    assert dropped is None
+    assert await prompt_builder._build_reminder_pending_section(None) is None
+
+
+def test_colon_clock_is_read_only_as_a_whole_clock():
+    from app.services.time_domain.reminders import colon_clock_to_words
+
+    assert colon_clock_to_words("7:00") == "7点00分"
+    assert colon_clock_to_words("明天 18：05 提醒我") == "明天 18点05分 提醒我"
+    for text in ("比分3:2", "12:345", "25:00", "1:30:00"):
+        assert colon_clock_to_words(text) == text
+
+
+@pytest.mark.asyncio
+async def test_build_system_prompt_carries_the_pending_reminder_section():
+    from app.services.chat.prompt_builder import build_system_prompt
+    from app.services.prompting.registry import PROMPT_DEFINITION_MAP
+
+    async def _prompt_text(key, *args, **kwargs):
+        definition = PROMPT_DEFINITION_MAP.get(key)
+        return definition.default_text if definition else ""
+
+    diagnostics: dict = {}
+    with (
+        patch("app.services.chat.prompt_builder.get_prompt_text", AsyncMock(side_effect=_prompt_text)),
+        patch("app.services.chat.prompt_builder.get_prompt_text_or_default",
+              AsyncMock(side_effect=_prompt_text)),
+    ):
+        waiting = await build_system_prompt(
+            agent=SimpleNamespace(name="小伴", values={"gender": "female"}),
+            reminder_pending={"status": "awaiting_time", "summary": "你要每天提醒我和你聊天哦"},
+            diagnostics=diagnostics,
+        )
+        plain = await build_system_prompt(
+            agent=SimpleNamespace(name="小伴", values={"gender": "female"}),
+        )
+    assert "## 提醒状态" in waiting and "还没有设上" in waiting
+    assert "你要每天提醒我和你聊天哦" in waiting
+    assert "## 提醒状态" not in plain
+
+
+@pytest.mark.asyncio
+async def test_pending_reminder_section_is_dropped_when_disabled_or_empty():
+    from app.services.chat import prompt_builder
+
+    pending = {"status": "awaiting_time", "summary": "提醒喝水"}
+    with patch.object(prompt_builder, "_get_optional_prompt", AsyncMock(return_value=None)):
+        assert await prompt_builder._build_reminder_pending_section(pending) is None
+    with patch.object(prompt_builder, "_get_optional_prompt", AsyncMock(return_value="   ")):
+        assert await prompt_builder._build_reminder_pending_section(pending) is None
+
+
+@pytest.mark.asyncio
+async def test_pending_set_reminder_roundtrip_keeps_the_miss_count():
+    from app.services.memory.interaction.deletion import load_pending_action, save_pending_action
+
+    stored = {}
+
+    async def _set(key, value, ex=None):
+        stored["raw"] = value
+
+    fake_redis = MagicMock(set=AsyncMock(side_effect=_set),
+                           get=AsyncMock(side_effect=lambda key: stored.get("raw")))
+    with patch("app.services.memory.interaction.deletion.get_redis",
+               new_callable=AsyncMock, return_value=fake_redis):
+        await save_pending_action("conv-1", action="set_reminder", summary="提醒喝水",
+                                  recurrence="daily", misses=2)
+        loaded = await load_pending_action("conv-1")
+    assert loaded["misses"] == 2 and loaded["recurrence"] == "daily"

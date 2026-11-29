@@ -7,6 +7,17 @@ import re
 
 _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
+# 7:00 / 07：30. Only a whole clock: not part of a ratio, score or longer number.
+_COLON_CLOCK = re.compile(r"(?<![\d:：])([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])")
+
+
+def colon_clock_to_words(text: str) -> str:
+    """7:00 → 7点00分, which the clock parser reads.
+
+    2026-11-16: asked "每天几点提醒你", the user answered "7:00"; it parsed as no
+    time at all, the pending reminder was dropped and never created.
+    """
+    return _COLON_CLOCK.sub(lambda m: f"{int(m[1])}点{m[2]}分", text)
 
 
 def _clock_only(query, text: str) -> bool:
@@ -130,6 +141,7 @@ def resolve_reminder_targets(
         parse_with_statement_time,
     )
 
+    message = colon_clock_to_words(message)
     anchor, end, execution = map(parse_time, (statement_at, statement_end_at, now))
     if execution is None:
         return ReminderTargets(True, (), "invalid_execution_clock")

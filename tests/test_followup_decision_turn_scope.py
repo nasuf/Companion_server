@@ -75,3 +75,17 @@ async def test_crisis_fallback_and_required_confirmation_never_reach_it(calls, t
             pass
     assert calls == [] and ctx.replies == ["面试结果出来了吗？"]
     assert "followup_decision" not in ctx.response_diagnostics["temporal_context"]
+
+
+async def test_a_reminder_promise_without_a_created_trigger_is_flagged(calls):
+    ctx = _ctx(replies=["行 那我到点就喊你"])
+    with pytest.raises(_Stop):
+        async for _ in graph_phases.normalize_reply(ctx):
+            pass
+    assert ctx.response_diagnostics["reminder_promise_unbacked"] is True
+    created = _ctx(replies=["行 那我到点就喊你"], response_diagnostics={
+        "temporal_context": {}, "reminder_confirmation_time": {"creation_status": "created"}})
+    with pytest.raises(_Stop):
+        async for _ in graph_phases.normalize_reply(created):
+            pass
+    assert "reminder_promise_unbacked" not in created.response_diagnostics

@@ -1116,6 +1116,7 @@ async def prepare_reply(ctx):
             expression_habits=expression_habits or None,
             red_packet_context=ctx.red_packet_context,
             gift_context=ctx.gift_context,
+            reminder_pending=ctx.response_diagnostics.get("reminder_pending"),
             offline_activity=offline_activity,
             location_context=ctx.location_context,
             activity_history=ctx.activity_history,
@@ -1411,6 +1412,10 @@ async def normalize_reply(ctx):
     if ctx.continuation_lines and (not ctx.reply_is_fallback) and not historical_answer:
         ctx.replies = [*ctx.continuation_lines, *ctx.replies]
     ctx.full_response = " ".join(ctx.replies)
+    from app.services.chat.intent_handlers import unbacked_reminder_promise
+
+    if unbacked_reminder_promise(ctx.full_response, ctx.response_diagnostics):
+        ctx.response_diagnostics["reminder_promise_unbacked"] = True
     from app.services.persona_grounding import guard_reply
 
     if historical_answer:

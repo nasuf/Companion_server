@@ -317,12 +317,19 @@ async def test_handler_processing_expiry_does_not_create_or_confirm(handler_io):
     )
 
 
-async def test_handler_unrelated_message_continues_normal_chat(handler_io):
+async def test_handler_unrelated_message_continues_normal_chat(handler_io, monkeypatch):
+    from app.services.memory.interaction import deletion
+
+    save = AsyncMock()
+    monkeypatch.setattr(deletion, "save_pending_action", save)
     await invoke(handler_io, "聊点别的吧")
     assert not handler_io.ctx.stopped
     handler_io.ctx.short_circuit_fn.assert_not_awaited()
     handler_io.create.assert_not_awaited()
-    preflight.clear_pending_deletion.assert_awaited_once()
+    # The first unrelated message keeps the reminder waiting for its time.
+    preflight.clear_pending_deletion.assert_not_awaited()
+    assert save.await_args.kwargs["misses"] == 1
+    assert handler_io.ctx.response_diagnostics["reminder_pending"]["status"] == "awaiting_time"
 
 
 async def test_expired_answer_says_the_time_has_passed(handler_io):
@@ -339,3 +346,13 @@ async def test_unclear_answer_keeps_the_unclear_reply(handler_io):
     handler_io.ctx.turn_clock = clock_for(RECEIVED, PROCESSING)
     await invoke(handler_io, "15分钟后")
     assert "不太明确" in handler_io.ctx.last_short_circuit_reply
+
+
+async def test_handler_unrelated_message_without_diagnostics_still_keeps_pending(handler_io, monkeypatch):
+    from app.services.memory.interaction import deletion
+
+    save = AsyncMock()
+    monkeypatch.setattr(deletion, "save_pending_action", save)
+    handler_io.ctx.response_diagnostics = None
+    await invoke(handler_io, "聊点别的吧")
+    assert not handler_io.ctx.stopped and save.await_args.kwargs["misses"] == 1

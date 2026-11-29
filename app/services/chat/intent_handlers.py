@@ -1087,6 +1087,52 @@ def _format_when_text(occur_dt) -> str:
     return format_when_text(occur_dt)
 
 
+# 作息/休息日陈述: "每周二 周五休息" "我周日不上班" 说的是安排, 不是让 AI 提醒。
+_SCHEDULE_STATEMENT = re.compile(r"(休息|上班|下班|放假|调休|值班|轮休|倒班|不上班)")
+
+
+_CLOCK = re.compile(r"\d{1,2}\s*[点时]")
+
+
+def is_schedule_statement(message: str) -> bool:
+    """A rest/work schedule stated without reminder wording or a clock time.
+
+    2026-11-16: "每周二 周五休息" arrived after the user had asked for a daily
+    reminder and was created as its own weekly reminder at 21:49. A message
+    with a clock ("早上7点，周二周五休息") still carries the time asked for.
+    """
+    from app.services.time_domain.parser import normalize_clock_words
+    from app.services.time_domain.reminders import colon_clock_to_words
+
+    msg = message.strip()
+    return (
+        bool(_SCHEDULE_STATEMENT.search(msg))
+        and not any(cue in msg for cue in REMINDER_ACTION_CUES)
+        and not _CLOCK.search(colon_clock_to_words(normalize_clock_words(msg)))
+    )
+
+
+# Replies that tell the user a reminder is set ("到点就喊你", "给你记上啦").
+_REMINDER_PROMISE = re.compile(
+    r"到点.{0,3}(喊|叫|提醒)你|(准时|按时|到时候?)(喊|叫|提醒)你|(给你|帮你)?(记上|设好|定好)(了|啦)"
+)
+
+
+def unbacked_reminder_promise(reply: str, diagnostics: dict | None) -> bool:
+    """The reply promises a reminder although none was created this turn.
+
+    Diagnostics only: counted so a model promise without a trigger is visible.
+    """
+    if not reply or not _REMINDER_PROMISE.search(reply):
+        return False
+    diagnostics = diagnostics or {}
+    return not any(
+        isinstance(diagnostics.get(key), dict)
+        and diagnostics[key].get("creation_status") in {"created", "partial"}
+        for key in ("reminder_direct_time", "reminder_confirmation_time")
+    )
+
+
 def classify_record_request_action(message: str) -> str:
     """把 RECORD_REQUEST 再分成提醒管理 / 普通记忆 / 用户自记笔记。
 
@@ -1132,6 +1178,8 @@ def classify_record_request_action(message: str) -> str:
         return "none"
 
     # 无显式“提醒我”但有明确未来/周期事项的历史行为仍保留为 reminder。
+    if is_schedule_statement(msg):
+        return "none"
     if any(cue in msg for cue in TIME_OR_EVENT_CUES):
         return "reminder"
     return "none"

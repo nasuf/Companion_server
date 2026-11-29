@@ -502,6 +502,21 @@ async def _build_red_packet_section(
     return _PromptBody(body, "chat.red_packet_reply")
 
 
+async def _build_reminder_pending_section(
+    pending: dict[str, Any] | None,
+) -> _PromptBody | None:
+    """A requested reminder still waiting for its time: nothing will fire yet."""
+    if not pending or pending.get("status") != "awaiting_time":
+        return None
+    tpl = await _get_optional_prompt("chat.reminder_pending")
+    if tpl is None:
+        return None
+    body = render_template(tpl, {"summary": str(pending.get("summary") or "")[:120]})
+    if not _has_prompt_body(body):
+        return None
+    return _PromptBody(body, "chat.reminder_pending")
+
+
 async def _build_gift_section(
     context: dict[str, Any] | None,
     intimacy_stage: str | None,
@@ -759,6 +774,7 @@ async def build_system_prompt(
     expression_habits: list[str] | None = None,
     red_packet_context: dict[str, Any] | None = None,
     gift_context: dict[str, Any] | None = None,
+    reminder_pending: dict[str, Any] | None = None,
     # 线下活动外出情境 (title/location/reached)，已到达现场时注入「当前线下活动」段。
     offline_activity: dict[str, Any] | None = None,
     # 双方所在地 (chat/location_context.LocationContext)，注入「你们各自在哪」段。
@@ -1138,6 +1154,18 @@ async def build_system_prompt(
         )
     else:
         _record_skipped_section(diagnostics, "红包回应")
+
+    pending_reminder = await _build_reminder_pending_section(reminder_pending)
+    if pending_reminder:
+        _append_section(
+            sections,
+            components,
+            "提醒状态",
+            pending_reminder.body,
+            prompt_key=pending_reminder.prompt_key,
+        )
+    else:
+        _record_skipped_section(diagnostics, "提醒状态")
 
     gift = await _build_gift_section(gift_context, intimacy_stage)
     if gift:

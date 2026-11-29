@@ -50,6 +50,10 @@ from app.services.time_domain.clock import _now_corrected
 logger = logging.getLogger(__name__)
 
 
+# Unrelated messages tolerated while a reminder waits for its time.
+PENDING_REMINDER_MAX_MISSES = 3
+
+
 @dataclass
 class PreflightCtx:
     """前置阶段共享上下文。`stopped=True` 表示 orchestrator 必须立即返回。"""
@@ -897,12 +901,34 @@ async def _handle_pending_set_reminder(
     }
     if ctx.response_diagnostics is not None:
         ctx.response_diagnostics["reminder_confirmation_time"] = time_diagnostics
-    has_any_time_expr = resolution.has_expression
+    from app.services.chat.intent_handlers import is_schedule_statement
+
+    # A stated rest day carries a weekday but is not the time being asked for.
+    has_any_time_expr = resolution.has_expression and not is_schedule_statement(user_message)
     if not has_any_time_expr:
-        await clear_pending_deletion(ctx.conversation_id)
+        # 2026-11-16: "记性不好会忘记" (sent a second before the ask-back) dropped
+        # the pending reminder, so the "7:00" that followed set nothing while the
+        # reply promised "到点就喊你". Keep it for a couple of unrelated messages.
+        misses = int(pending.get("misses") or 0) + 1
+        kept = misses < PENDING_REMINDER_MAX_MISSES
+        if kept:
+            from app.services.memory.interaction.deletion import save_pending_action
+            await save_pending_action(
+                ctx.conversation_id, action="set_reminder",
+                summary=summary[:200], recurrence=recurrence, misses=misses,
+            )
+        else:
+            await clear_pending_deletion(ctx.conversation_id)
+        if ctx.response_diagnostics is not None:
+            # The main reply reads this: nothing is scheduled for this request.
+            ctx.response_diagnostics["reminder_pending"] = {
+                "status": "awaiting_time" if kept else "dropped",
+                "summary": summary[:120], "misses": misses,
+            }
         logger.info(
             f"[SET-REMINDER-PENDING] user message has no time expression "
-            f"({user_message[:30]!r}); cleared pending, not blocking main flow"
+            f"({user_message[:30]!r}); {'kept' if kept else 'cleared'} pending "
+            f"(miss {misses}), not blocking main flow"
         )
         # 不 stop, 不发回复 — 让 user_message 走正常 orchestrator
         return

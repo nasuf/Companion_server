@@ -433,6 +433,7 @@ async def save_pending_action(
     summary: str | None = None,
     recurrence: str | None = None,
     reschedule_ticket: dict | None = None,
+    misses: int = 0,
 ) -> None:
     """统一跨消息 pending 写入. action ∈ {delete, reschedule, set_reminder}.
 
@@ -452,6 +453,8 @@ async def save_pending_action(
         payload["summary"] = summary
     if action == "set_reminder" and isinstance(recurrence, str) and recurrence in {"once", "daily", "weekly", "monthly", "yearly"}:
         payload["recurrence"] = recurrence
+    if action == "set_reminder" and misses:
+        payload["misses"] = int(misses)
     redis = await get_redis()
     async with user_erasure.conversation_write_scope(conversation_id):
         await redis.set(
@@ -498,6 +501,9 @@ async def load_pending_action(conversation_id: str) -> dict | None:
         }
         if data.get("action") == "set_reminder" and isinstance(data.get("recurrence"), str) and data["recurrence"] in {"once", "daily", "weekly", "monthly", "yearly"}:
             result["recurrence"] = data["recurrence"]
+        misses = data.get("misses")
+        if data.get("action") == "set_reminder" and type(misses) is int and misses > 0:
+            result["misses"] = misses
         if data.get("action") == "reschedule":
             result["reschedule_ticket"] = data.get("reschedule_ticket")
         return result

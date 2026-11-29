@@ -137,6 +137,29 @@ def test_record_request_action_classifier_separates_memory_from_reminder():
     assert classify_record_request_action("你还记得我喜欢的那个舞蹈家吗") == "none"
     assert classify_record_request_action("明天十点半提醒我练手冲") == "reminder"
     assert classify_record_request_action("提醒内容还是那句：练手冲") == "reminder_content"
+    # 2026-11-16: a stated rest day was created as its own weekly reminder.
+    assert classify_record_request_action("每周二 周五休息") == "none"
+    assert classify_record_request_action("我周日不上班") == "none"
+    assert classify_record_request_action("每天七点提醒我上班") == "reminder"
+    assert classify_record_request_action("周五要开会") == "reminder"
+    # A clock time is still the answer being asked for.
+    assert classify_record_request_action("早上7点，周二周五休息") == "reminder"
+    assert classify_record_request_action("7:00 周五休息") == "reminder"
+
+
+def test_unbacked_reminder_promise_is_flagged_only_without_a_created_trigger():
+    from app.services.chat.intent_handlers import unbacked_reminder_promise
+
+    for reply in ("行 那我到点就喊你", "那我每天七点准时喊你", "好嘞，我给你记上啦"):
+        assert unbacked_reminder_promise(reply, {}) is True
+        assert unbacked_reminder_promise(
+            reply, {"reminder_confirmation_time": {"creation_status": "created"}}) is False
+        assert unbacked_reminder_promise(
+            reply, {"reminder_direct_time": {"creation_status": "partial"}}) is False
+    assert unbacked_reminder_promise(
+        "到点就喊你", {"reminder_direct_time": {"creation_status": "failed"}}) is True
+    assert unbacked_reminder_promise("今天好累呀", {}) is False
+    assert unbacked_reminder_promise("", None) is False
 
 
 # ═══════════════════════════════════════════════════════════════════

@@ -306,6 +306,13 @@ CHAT_RED_PACKET_REPLY_PROMPT = (
     "用你平时跟对方说话的方式回应，让人听得出来这份分量被你接住了。"
 )
 
+CHAT_REMINDER_PENDING_PROMPT = (
+    "对方之前让你提醒：{summary}\n"
+    "这个提醒还没有设上，因为还不知道具体几点提醒。"
+    "不要说「到点喊你」「我记着了」「绝对不会忘」这类已经设好的话；"
+    "如果话题合适，自然地问一句具体几点，对方说出时间后才会真的设上。"
+)
+
 CHAT_RED_PACKET_USER_MESSAGE_PROMPT = (
     "用户刚刚给你发了一个红包，金额 {ticket_amount} 钞票"
     "（对你来说相当于 {agent_value_yuan} 元人民币的心意）。"

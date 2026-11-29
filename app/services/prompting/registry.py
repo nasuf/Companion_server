@@ -51,6 +51,7 @@ from app.services.prompting.defaults import (
     CHAT_RED_PACKET_REPLY_PROMPT,
     CHAT_RED_PACKET_USER_MESSAGE_PROMPT,
     CHAT_GIFT_REPLY_PROMPT,
+    CHAT_REMINDER_PENDING_PROMPT,
     CHAT_GIFT_USER_MESSAGE_PROMPT,
     CHAT_AI_MOOD_SECTION_PROMPT,
     CHAT_EXPRESSION_HABITS_SECTION_PROMPT,
@@ -678,6 +679,13 @@ PROMPT_DEFINITIONS = [
         "聊天气泡仍是空文本+卡片。运行时注入 {ticket_amount} {agent_value_yuan} "
         "{offering_count} {previous_summary} {blessing}。",
         CHAT_RED_PACKET_USER_MESSAGE_PROMPT,
+    ),
+    PromptDefinition(
+        "chat.reminder_pending", "提醒未设上", "聊天热路径", "提醒",
+        "【工程扩展】用户要过提醒、但还没给出具体时间时注入主回复，避免模型承诺"
+        "一个并不存在的提醒。运行时注入 {summary}（用户原话）。",
+        CHAT_REMINDER_PENDING_PROMPT,
+        required_vars=("summary",),
     ),
     PromptDefinition(
         "chat.gift_reply", "礼物回应", "聊天热路径", "礼物",
