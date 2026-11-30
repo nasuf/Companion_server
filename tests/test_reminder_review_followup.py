@@ -260,3 +260,20 @@ def test_a_passed_bare_clock_is_never_moved_to_the_evening(text):
     source = datetime(2026, 11, 30, 14, tzinfo=BJ)
     assert not reminders.resolve_reminder_targets(
         text, statement_at=source, statement_end_at=source, now=source).targets
+
+
+
+@pytest.mark.parametrize("text,hour,minute", [
+    ("明天八点四十五的闹钟提醒我", 8, 45),
+    ("九点二十出发提醒我", 9, 20),
+    ("明早七点五十集合提醒我", 7, 50),
+    ("十点三十开会提醒我", 10, 30),
+    ("九点四十五准时叫我", 9, 45),
+    ("明天八点三十见，提醒我", 8, 30),
+])
+def test_spoken_minutes_before_an_activity_are_kept(text, hour, minute):
+    # Third review of B01.09: a whitelist after the minutes set these on the hour.
+    source = datetime(2026, 11, 30, 7, tzinfo=BJ)
+    [target] = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source).targets
+    assert (target.hour, target.minute) == (hour, minute)

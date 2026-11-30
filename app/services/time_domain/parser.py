@@ -141,10 +141,11 @@ def normalize_clock_words(text: str) -> str:
                   lambda m: str(_parse_cn_number(m[1])) + "分", text)
     # 九点四十五 / 十点十五: spoken minutes without 分. Two or more numerals with
     # a 十, so 八点五 (8:05 or 8:50?) stays unread.
-    # Only where a clock ends: the text end, punctuation, or a reminder word.
-    # 第九点十五条, 九点十周年 and 七点十一路 stay text.
+    # Not before a counter: 第九点十五条, 九点十周年, 七点十一路, 九点二十几.
+    # A whitelist dropped the minutes of 九点二十出发 / 八点四十五的闹钟 instead.
     text = re.sub(r"(?<=\d[点时])([一二三四五]?十[一二三四五六七八九]?)"
-                  r"(?=$|[\s，,。.、；;！!？?~～]|提醒|叫|喊|到|至|左右|吧|啊|呀|哦|呢|前|后|的时候)",
+                  r"(?![零一二三四五六七八九十两\d]"
+                  r"|集(?!合)|[分秒钟个天点时号日月周年路届期班条块元岁几多人次件位张页篇本层楼度米斤克])",
                   lambda m: f"{_parse_cn_number(m[1])}分", text)
     # 八点一刻 → 8点15分; 一刻钟 is a duration, not a clock reading.
     text = re.sub(r"(?<=[点时])一刻(?!钟)", "15分", text)

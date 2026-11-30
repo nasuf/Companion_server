@@ -120,14 +120,21 @@ def precise_reminder_time(
 
 # A clock read with its period, today: 早上8点 at 14:00 has really passed.
 _PERIOD_CLOCK = re.compile(
-    r"(?:今天|今早)?\s*(早上|早晨|上午|中午|下午|晚上|傍晚)的?\s*(\d{1,2})[点时](?:\d{1,2}分?)?")
-# What may follow the clock in its clause: the request itself, not narration
-# ("下午3点开完会了，晚点提醒我" names a past event, not the reminder time).
-_AFTER_CLOCK = re.compile(r"\s*(?:提醒|叫|喊|吧|啊|呀|哦|呢|左右|的时候|$|[，,。；;！!？?~～])")
+    r"(?:今天)?\s*(早上|早晨|上午|中午|下午|晚上|傍晚|今早)的?\s*(\d{1,2})[点时](?:\d{1,2}分?)?")
+# The rest of the clock's clause must be the request itself: "早上8点吃药提醒我",
+# not narration ("下午3点，开完会了，晚点提醒我") or a question ("早上8点？").
+_REQUEST_AFTER_CLOCK = re.compile(
+    r"(?:钟|整)?(?:[^，,。；;！!？?\s]{0,6}?(?:提醒|叫|喊)[^，,。；;！!？?]*|吧|啊|呀|哦|呢|左右)?"
+    r"\s*[。.!！~～]*\s*$"
+    r"|(?:钟|整)?\s*[，,]\s*(?:记得)?(?:提醒|叫|喊)[^，,。；;！!？?]*[。.!！~～]*\s*$"
+)
+_NOT_THE_REQUEST = re.compile(r"了|晚点|待会|一会|过会|等下|之后|以后|完")
 # Anything that may move the target off today or make it repeat.
 _OTHER_DAY = re.compile(
-    r"\d{1,2}\s*[号日]|[一二三四五六七八九十]{1,3}\s*[号日]|节|元旦|明|后天|下周|下个|年"
-    r"|工作日|每|天天|周[一二三四五六日天]|星期|礼拜|今晚|夜里|半夜|凌晨"
+    r"\d{1,2}\s*[号日]|[一二三四五六七八九十]{1,3}\s*[号日]|节|元旦"
+    r"|明天|明早|明晚|明儿|后天|下周|下个|明年|后年|\d\s*年|年底|年初"
+    r"|工作日|每天|每日|每周|每星期|每礼拜|每月|每年|每晚|每早|每个(?:工作日|周|月|星期|礼拜|早上|晚上)"
+    r"|天天|周[一二三四五六日天]|星期|礼拜|今晚|夜里|半夜|凌晨"
 )
 
 
@@ -156,7 +163,9 @@ def passed_clock(message: str, *, statement_at: datetime | None) -> bool:
         return False
     spans = binding["spans"]
     clock = _PERIOD_CLOCK.fullmatch(text[spans[-1]["start"]:spans[-1]["end"]])
-    if clock is None or not _AFTER_CLOCK.match(text, spans[-1]["end"]):
+    rest = text[spans[-1]["end"]:]
+    if (clock is None or not _REQUEST_AFTER_CLOCK.match(rest)
+            or _NOT_THE_REQUEST.search(rest)):
         return False
     if clock[1] in {"晚上", "傍晚"} and int(clock[2]) < 6:
         return False  # 晚上1点 is after midnight
