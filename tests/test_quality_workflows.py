@@ -1065,3 +1065,37 @@ async def test_daily_judge_pins_temperature_and_records_it_in_the_signature(
     assert sent["temperature"] == judge.TEMPERATURE == 0.0
     # A verdict judged at another temperature belongs to a different protocol.
     assert judge.SIGNATURE != hashlib.sha256(judge.INSTRUCTION.encode()).hexdigest()
+
+
+def test_reminder_outcome_tells_the_judge_whether_a_reminder_was_set():
+    # User standard 2026-11-29: a promised reminder is a problem only when none was set.
+    import json as _json
+
+    from app.services.quality.sampling import reminder_outcome
+
+    def row(diag):
+        return {"metadata": {"response_diagnostics": diag}}
+
+    created = {"reminder_direct_time": {"creation_status": "created",
+                                        "created_targets": ["2026-11-18T08:00:00+08:00"]}}
+    assert reminder_outcome([row(created)]) == {
+        "status": "created", "targets": ["2026-11-18T08:00:00+08:00"]}
+    assert reminder_outcome([row({"reminder_confirmation_time": {"creation_status": "partial"}})])[
+        "status"] == "created"
+    assert reminder_outcome([row({"reminder_direct_time": {"creation_status": "not_attempted"}})])[
+        "status"] == "not_created"
+    assert reminder_outcome([row({"reminder_pending": {"status": "awaiting_time"}})])[
+        "status"] == "not_created"
+    assert reminder_outcome([row({"topic": 1})])["status"] == "none_attempted"
+    # Stored as text, or without diagnostics at all.
+    assert reminder_outcome([{"metadata": _json.dumps({"response_diagnostics": created})}])[
+        "status"] == "created"
+    assert reminder_outcome([{"metadata": "not json"}, {"metadata": None}])["status"] == "not_collected"
+    assert reminder_outcome([])["status"] == "not_collected"
+
+
+def test_judge_instruction_carries_the_product_standards():
+    from app.services.quality import judge
+
+    assert "reminder_outcome" in judge.INSTRUCTION and "fabricated_action" in judge.INSTRUCTION
+    assert "换个说法再说一遍" in judge.INSTRUCTION

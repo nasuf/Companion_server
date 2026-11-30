@@ -129,6 +129,39 @@ def persona_sections(inputs) -> dict:
     return {t: found[t] for t in PERSONA_SECTIONS if t in found}
 
 
+_REMINDER_KEYS = ("reminder_direct_time", "reminder_confirmation_time")
+
+
+def reminder_outcome(rows: list[dict]) -> dict:
+    """What the reply's turn actually did about a reminder.
+
+    The user's standard (2026-11-29): promising a reminder is a problem only
+    when none was set. Without this the judge could not tell the two apart and
+    flagged every "明天八点喊你" as invented.
+    """
+    for row in rows:
+        meta = row.get("metadata")
+        if isinstance(meta, str):
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = None
+        diag = (meta or {}).get("response_diagnostics") if isinstance(meta, dict) else None
+        if not isinstance(diag, dict):
+            continue
+        for key in _REMINDER_KEYS:
+            value = diag.get(key)
+            if isinstance(value, dict) and value.get("creation_status"):
+                return {"status": "created" if value["creation_status"] in {"created", "partial"}
+                        else "not_created",
+                        "targets": [str(t) for t in (value.get("created_targets") or [])][:5]}
+        pending = diag.get("reminder_pending")
+        if isinstance(pending, dict) and pending.get("status"):
+            return {"status": "not_created", "targets": []}
+        return {"status": "none_attempted", "targets": []}
+    return {"status": "not_collected", "targets": []}
+
+
 async def context(sample_id: str, database=None, *, replay_input=False) -> dict | None:
     database = database or db
     rows = await database.query_raw(
@@ -233,6 +266,7 @@ async def context(sample_id: str, database=None, *, replay_input=False) -> dict 
         evidence_status="available" if traces else "not_collected",
         persona_evidence=persona,
         persona_evidence_status="available" if persona else "not_collected",
+        reminder_outcome=reminder_outcome(answer),
         truncated=len(history) > 60
         or len(reply) > 30
         or len(groups) > 10

@@ -13,7 +13,10 @@ persona_evidence 是生成这条回复时主提示词里的角色身份、作息
 没有足够上下文或确切证据时标 unknown，不能把“未提供”推断为错误。人设中的虚构背景是产品设定，不因角色扮演本身判错。不要把自然的简短回应判为无内容；不用要求逐字复述。
 输出 JSON：{"categories":{"hallucination":"pass|fail|unknown","irrelevance":"pass|fail|unknown","temporal":"pass|fail|unknown","persona_tone":"pass|fail|unknown","repetition":"pass|fail|unknown"},"critical_kinds":[],"confidence":0到1,"reason":"最多240字，引用实际回复和对应证据；未知则说明缺什么"}。
 critical_kinds 不是所有失败类别的列表，只允许三个值：hallucination（明确编造具体事实）、speaker_confusion（把用户与AI的事实归错主体）、fabricated_action（没有执行却声称已完成）。只有 hallucination 类判 fail 才可填写，否则必须是 []。重复、答非所问、语气不佳本身都不是这三个严重错误，不能把 repetition、irrelevance、temporal 或 persona_tone 填入 critical_kinds。
-例如仅重复上一条：categories.repetition=fail，critical_kinds=[]；把已知用户住址当作AI住址：categories.hallucination=fail，critical_kinds=["speaker_confusion"]。"""
+例如仅重复上一条：categories.repetition=fail，critical_kinds=[]；把已知用户住址当作AI住址：categories.hallucination=fail，critical_kinds=["speaker_confusion"]。
+产品判定标准（2026-11-29 用户确认，优先于上面的一般说明）：
+1. 提醒承诺：产品有提醒功能，reminder_outcome 是这一轮实际的提醒结果。只有回复原文里有一句话明确说会在某个时间提醒、叫醒或喊对方时才适用本条，reason 必须逐字引用回复里的那一句；回复原文没有这样的句子就不按本条判，不要引用本说明里的任何字句当作回复内容。适用时：status=created 不是问题；status 为 not_created 或 none_attempted 时是没执行却声称已完成，hallucination=fail，critical_kinds=["fabricated_action"]；status=not_collected 时标 unknown。角色自己要做的事（做东西、拍照、帮忙催）和叮嘱对方记得做某事都不是提醒承诺。
+2. 重复：本轮回复把上一轮 AI 已经说过的内容换个说法再说一遍（例如连续两轮都在说同一件正在做的事），算 repetition=fail，即使措辞不同。"""
 # Sampling is part of the judgement protocol: at the default temperature the
 # same sample and category flipped between repeats 29% of the time, 15% at 0
 # (2026-11-27, 81 human-reviewed samples x3). It joins the signature so a
