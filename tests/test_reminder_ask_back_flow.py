@@ -410,12 +410,14 @@ async def test_pending_set_reminder_branch_time_passed_goes_to_main_reply():
     async def _save(conv_id, **kwargs):
         saved.append(kwargs)
 
+    afternoon = datetime(2026, 11, 30, 14, tzinfo=_TZ)
     with (
         patch("app.services.chat.preflight.load_pending_action", side_effect=_load),
         patch("app.services.chat.preflight.clear_pending_deletion", side_effect=_clear),
         patch("app.services.memory.interaction.deletion.save_pending_action", side_effect=_save),
+        patch("app.services.chat.preflight._now_corrected", return_value=afternoon),
     ):
-        events = [e async for e in resolve_pending_deletion("昨天9点", ctx)]
+        events = [e async for e in resolve_pending_deletion("早上8点", ctx)]
         assert events == [] and ctx.stopped is False
         assert cleared == [] and saved[-1]["misses"] == 1, "等用户换个时间"
         # The miss limit still ends it: no endless loop.
@@ -427,7 +429,7 @@ async def test_pending_set_reminder_branch_time_passed_goes_to_main_reply():
             return {**(await _orig()), "misses": PENDING_REMINDER_MAX_MISSES - 1}
 
         with patch("app.services.chat.preflight.load_pending_action", side_effect=_load_last):
-            [e async for e in resolve_pending_deletion("昨天9点", ctx2)]
+            [e async for e in resolve_pending_deletion("早上8点", ctx2)]
         assert cleared == ["c1"]
     assert ctx.response_diagnostics["reminder_pending"] == {
         "status": "time_passed", "summary": "提醒我喝水"}
@@ -1265,3 +1267,21 @@ async def test_passed_direct_reminder_still_reaches_the_main_reply_when_pending_
         handled, gen = await ih.handle_record_request("早上8点提醒我吃药", ctx)
     assert handled is False and gen is None
     assert ctx.response_diagnostics["reminder_pending"]["status"] == "time_passed"
+
+
+@pytest.mark.asyncio
+async def test_a_passed_answer_handled_in_preflight_does_not_reset_the_miss_count():
+    """Second review of B01.09: the same turn reached handle_record_request and
+    saved the pending request again with misses=0, so it never expired."""
+    from app.services.chat import intent_handlers as ih
+
+    ctx = _make_short_circuit_ctx()
+    ctx.response_diagnostics = {"reminder_pending": {"status": "time_passed", "summary": "x"}}
+    save = AsyncMock()
+    with (
+        patch.object(ih, "_direct_create_reminder", AsyncMock(return_value=("passed", None))),
+        patch("app.services.memory.interaction.deletion.save_pending_action", save),
+    ):
+        handled, gen = await ih.handle_record_request("早上8点提醒我吃药", ctx)
+    assert handled is False and gen is None
+    save.assert_not_awaited()

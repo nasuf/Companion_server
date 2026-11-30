@@ -964,7 +964,8 @@ async def _handle_pending_set_reminder(
             AMBIGUOUS_REMINDER_REPLY, note_reminder_time_passed, reminder_time_passed,
         )
 
-        if reminder_time_passed(resolution.reason, answer, recurrence or "once"):
+        if reminder_time_passed(resolution.reason, answer, statement_at=parse_now,
+                                recurrence=recurrence or "once"):
             # The main reply says the time has passed; nothing is set.
             await _keep_after_passed_time(ctx, summary, recurrence, prior_misses)
             return

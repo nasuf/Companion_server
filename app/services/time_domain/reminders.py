@@ -118,6 +118,52 @@ def precise_reminder_time(
     return True, None
 
 
+# A clock read with its period, today: 早上8点 at 14:00 has really passed.
+_PERIOD_CLOCK = re.compile(
+    r"(?:今天|今早)?\s*(早上|早晨|上午|中午|下午|晚上|傍晚)的?\s*(\d{1,2})[点时](?:\d{1,2}分?)?")
+# What may follow the clock in its clause: the request itself, not narration
+# ("下午3点开完会了，晚点提醒我" names a past event, not the reminder time).
+_AFTER_CLOCK = re.compile(r"\s*(?:提醒|叫|喊|吧|啊|呀|哦|呢|左右|的时候|$|[，,。；;！!？?~～])")
+# Anything that may move the target off today or make it repeat.
+_OTHER_DAY = re.compile(
+    r"\d{1,2}\s*[号日]|[一二三四五六七八九十]{1,3}\s*[号日]|节|元旦|明|后天|下周|下个|年"
+    r"|工作日|每|天天|周[一二三四五六日天]|星期|礼拜|今晚|夜里|半夜|凌晨"
+)
+
+
+def passed_clock(message: str, *, statement_at: datetime | None) -> bool:
+    """The one time the message names is a clock earlier today that has passed.
+
+    Only the parser's own target counts: narrated times ("早上8点就起了，9点提醒我"),
+    dates it cannot read (1号, 元旦), cross-midnight clocks and repeating wording
+    are asked instead (review of B01.09).
+    """
+    from app.services.time_domain.clock import _TZ
+    from app.services.time_domain.parser import normalize_clock_words
+    from app.services.time_domain.query import resolve_temporal_query
+
+    if statement_at is None:
+        return False
+    text = normalize_clock_words(colon_clock_to_words(message))
+    if _OTHER_DAY.search(text):
+        return False
+    query = resolve_temporal_query(text, anchor=statement_at, anchor_source="persisted_message")
+    binding = query.binding or {}
+    if (query.status != "resolved" or len(query.expressions) != 1
+            or binding.get("decision") not in {"single_expression", "adjacent_day_time"}
+            or query.expressions[0].precision not in {"hour", "minute"}
+            or not binding.get("spans")):
+        return False
+    spans = binding["spans"]
+    clock = _PERIOD_CLOCK.fullmatch(text[spans[-1]["start"]:spans[-1]["end"]])
+    if clock is None or not _AFTER_CLOCK.match(text, spans[-1]["end"]):
+        return False
+    if clock[1] in {"晚上", "傍晚"} and int(clock[2]) < 6:
+        return False  # 晚上1点 is after midnight
+    start, local_now = query.expressions[0].start, statement_at.astimezone(_TZ)
+    return start.astimezone(_TZ).date() == local_now.date() and start <= statement_at
+
+
 @dataclass(frozen=True)
 class ReminderTimeResolution:
     has_expression: bool

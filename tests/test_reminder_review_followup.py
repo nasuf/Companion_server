@@ -247,7 +247,10 @@ def test_ambiguous_or_duration_words_are_not_minutes():
     # Review of 0db431c6: counters after the numerals are not minutes.
     for text, expected in (("第九点十五条", "第9点十五条"), ("九点十五块钱", "9点十五块钱"),
                            ("两点五十岁", "2点五十岁"), ("九点二十几", "9点二十几"),
-                           ("3点十几分", "3点十几分"), ("九点三十号", "9点三十号")):
+                           ("3点十几分", "3点十几分"), ("九点三十号", "9点三十号"),
+                           ("九点十周年", "9点十周年"), ("七点十一路公交", "7点十一路公交"),
+                           ("差一点十二月就到了", "差1点十二月就到了"),
+                           ("九点十五到十点", "9点15分到10点"), ("三点二十左右", "3点20分左右")):
         assert normalize_clock_words(text) == expected, text
 
 

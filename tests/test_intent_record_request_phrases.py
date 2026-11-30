@@ -293,16 +293,30 @@ def test_reminder_requests_that_mention_work_are_not_schedule_statements():
     assert has_clock_or_offset("早上七点") and not has_clock_or_offset("明天去看电影")
 
 
-def test_only_a_pinned_clock_or_an_elapsed_offset_counts_as_passed():
-    """User decision 2026-11-30: a passed time is told by the main reply. A bare
-    clock (tonight? after midnight?), repeating reminders and chat are asked."""
+def test_only_the_parsed_target_earlier_today_counts_as_passed():
+    """User decision 2026-11-30: a passed time is told by the main reply. Second
+    review of B01.09: only the parser's one target counts, not narration, dates
+    it cannot read, cross-midnight clocks or repeating wording."""
+    from datetime import datetime, timedelta, timezone
+
     from app.services.chat.intent_handlers import reminder_time_passed
 
-    for msg in ("今天早上8点提醒我", "早上8点提醒我", "下午3点提醒我", "昨天9点提醒我",
-                "30号8点提醒我", "今天大概8点提醒我", "早上7:30提醒我"):
-        assert reminder_time_passed("past_or_unresolved", msg), msg
-    for msg in ("9点提醒我", "1点提醒我", "两点提醒我", "今天好累 9点就睡", "今天下班太累了，8点吧"):
-        assert not reminder_time_passed("past_or_unresolved", msg), msg
-    assert not reminder_time_passed("past_or_unresolved", "每周早上9点提醒我", "weekly")
+    bj = timezone(timedelta(hours=8))
+
+    def passed(msg, hour, recurrence="once"):
+        at = datetime(2026, 11, 30, hour, tzinfo=bj)
+        return reminder_time_passed("past_or_unresolved", msg, statement_at=at, recurrence=recurrence)
+
+    for msg, hour in (("今天早上8点提醒我吃药", 14), ("早上8点提醒我", 14), ("下午3点提醒我", 16),
+                      ("今天下午两点半提醒我", 15), ("早上7:30提醒我", 14), ("晚上8点提醒我吃药", 21)):
+        assert passed(msg, hour), msg
+    for msg, hour in (("1号早上9点提醒我", 14), ("今晚1点提醒我", 23), ("晚上1点提醒我", 23),
+                      ("夜里12点提醒我", 14), ("元旦早上9点", 14), ("工作日早上8点提醒我", 14),
+                      ("早上8点就起了，9点提醒我", 14), ("昨天10点睡的，8点提醒我", 14),
+                      ("今天下午3点开完会了，晚点提醒我", 16), ("9点提醒我", 14),
+                      ("今天好累 9点就睡", 22), ("下午3点提醒我", 14)):
+        assert not passed(msg, hour), msg
+    assert not passed("早上8点提醒我", 14, "weekly")
+    assert not reminder_time_passed("past_or_unresolved", "早上8点提醒我", statement_at=None)
     assert reminder_time_passed("expired_before_processing", "15秒后提醒我")
     assert not reminder_time_passed("no_expression", "早上8点")
