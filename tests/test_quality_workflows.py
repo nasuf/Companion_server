@@ -1086,7 +1086,19 @@ def test_reminder_outcome_tells_the_judge_whether_a_reminder_was_set():
         "status"] == "not_created"
     assert reminder_outcome([row({"reminder_pending": {"status": "awaiting_time"}})])[
         "status"] == "not_created"
-    assert reminder_outcome([row({"topic": 1})])["status"] == "none_attempted"
+    # Nothing this turn: an earlier turn may have set it, so the judge cannot tell.
+    assert reminder_outcome([row({"topic": 1})])["status"] == "no_action_this_turn"
+    assert reminder_outcome([row({"reminder_confirmation_time": {
+        "creation_status": "created", "target_at": "2026-11-18T08:00:00+08:00"}})])[
+        "targets"] == ["2026-11-18T08:00:00+08:00"]
+    assert reminder_outcome([row({"reminder_reschedule": {"status": "applied"}})])[
+        "status"] == "created"
+    assert reminder_outcome([row({"reminder_reschedule": {"status": "not_applied"}})])[
+        "status"] == "no_action_this_turn"
+    assert reminder_outcome([row({"reminder_pause": {"action": "resume", "count": 2}})])[
+        "status"] == "created"
+    assert reminder_outcome([row({"reminder_pause": {"action": "pause", "count": 2}})])[
+        "status"] == "no_action_this_turn"
     # Stored as text, or without diagnostics at all.
     assert reminder_outcome([{"metadata": _json.dumps({"response_diagnostics": created})}])[
         "status"] == "created"

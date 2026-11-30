@@ -152,13 +152,22 @@ def reminder_outcome(rows: list[dict]) -> dict:
         for key in _REMINDER_KEYS:
             value = diag.get(key)
             if isinstance(value, dict) and value.get("creation_status"):
+                targets = value.get("created_targets") or (
+                    [value["target_at"]] if value.get("target_at") else [])
                 return {"status": "created" if value["creation_status"] in {"created", "partial"}
                         else "not_created",
-                        "targets": [str(t) for t in (value.get("created_targets") or [])][:5]}
+                        "targets": [str(t) for t in targets][:5]}
         pending = diag.get("reminder_pending")
         if isinstance(pending, dict) and pending.get("status"):
             return {"status": "not_created", "targets": []}
-        return {"status": "none_attempted", "targets": []}
+        # Rescheduled or resumed reminders exist; so may one set in an earlier
+        # turn, which this turn's diagnostics cannot show (review of CHAT01.01.J).
+        changed = diag.get("reminder_reschedule"), diag.get("reminder_pause")
+        if (isinstance(changed[0], dict) and changed[0].get("status") == "applied") or (
+                isinstance(changed[1], dict) and changed[1].get("action") == "resume"
+                and changed[1].get("count")):
+            return {"status": "created", "targets": []}
+        return {"status": "no_action_this_turn", "targets": []}
     return {"status": "not_collected", "targets": []}
 
 
