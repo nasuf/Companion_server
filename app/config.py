@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     # Samples whose exact input can no longer be replayed are reported apart
     # from the gate; above this share of all samples the run is incomplete.
     quality_max_unknown_rate: float = Field(default=0.05, ge=0, le=0.5)
-    quality_judge_model: str = "qwen3.5-flash"
+    quality_judge_model: str = "qwen3.5-plus"
     quality_enabled: bool = True  # qualified admin-only worker; QUALITY_ENABLED=false stops dispatch
     quality_oidc_repository: str = "nasuf/Companion_server"
     quality_oidc_repository_id: str = "1180603795"
