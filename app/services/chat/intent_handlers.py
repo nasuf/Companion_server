@@ -1088,11 +1088,27 @@ def note_reminder_time_passed(diagnostics: dict | None, summary: str) -> None:
         diagnostics["reminder_pending"] = {"status": "time_passed", "summary": summary[:120]}
 
 
-def reminder_time_passed(reason: str, message: str) -> bool:
-    """The message named a clock or an offset, and that moment is already gone."""
-    return reason in EXPIRED_REMINDER_REASONS or (
-        reason == "past_or_unresolved" and has_clock_or_offset(message)
-    )
+# A clock pinned to today or a past day: 早上8点 at 14:00 has really passed.
+# A bare 9点 may mean tonight and 凌晨1点 after midnight; those are asked.
+_PINNED_CLOCK = re.compile(
+    r"(?:今天|今早|今晚|昨天|前天|早上|早晨|上午|中午|下午|晚上|傍晚|夜里|\d{1,2}\s*[号日])"
+    r"(?:的|大约|大概|差不多|左右)?\s*(?:\d{1,2}|[零一二三四五六七八九十两]{1,3})\s*[点时:：]"
+)
+
+
+def reminder_time_passed(reason: str, message: str, recurrence: str = "once") -> bool:
+    """The asked-for moment is already gone, not merely unclear.
+
+    An elapsed offset or a clock pinned to a period or day ("今天早上8点" at
+    14:00). A bare clock, 凌晨, and repeating reminders have a later reading
+    and are asked instead.
+    """
+    if reason in EXPIRED_REMINDER_REASONS:
+        return True
+    from app.services.time_domain.reminders import colon_clock_to_words
+
+    return (reason == "past_or_unresolved" and recurrence == "once"
+            and bool(_PINNED_CLOCK.search(colon_clock_to_words(message))))
 AMBIGUOUS_REMINDER_REPLY = "这几条消息里的时间我还没对齐，这条先没记上。请把提醒事项和具体时间放在同一条消息里再告诉我吧~"
 
 
@@ -1379,7 +1395,7 @@ async def _direct_create_reminder(
     if ctx.response_diagnostics is not None:
         ctx.response_diagnostics["reminder_direct_time"] = time_diagnostics
     occur_times = list(resolution.targets)
-    if reminder_time_passed(resolution.reason, user_message):
+    if reminder_time_passed(resolution.reason, user_message, recurrence):
         return ("passed", None)
     if resolution.reason in {"invalid_statement_interval",
                              "missing_statement_clock", "ambiguous_statement_interval",

@@ -291,3 +291,18 @@ def test_reminder_requests_that_mention_work_are_not_schedule_statements():
         assert is_schedule_statement(msg), msg
     assert has_clock_or_offset("7:00") and has_clock_or_offset("半小时后")
     assert has_clock_or_offset("早上七点") and not has_clock_or_offset("明天去看电影")
+
+
+def test_only_a_pinned_clock_or_an_elapsed_offset_counts_as_passed():
+    """User decision 2026-11-30: a passed time is told by the main reply. A bare
+    clock (tonight? after midnight?), repeating reminders and chat are asked."""
+    from app.services.chat.intent_handlers import reminder_time_passed
+
+    for msg in ("今天早上8点提醒我", "早上8点提醒我", "下午3点提醒我", "昨天9点提醒我",
+                "30号8点提醒我", "今天大概8点提醒我", "早上7:30提醒我"):
+        assert reminder_time_passed("past_or_unresolved", msg), msg
+    for msg in ("9点提醒我", "1点提醒我", "两点提醒我", "今天好累 9点就睡", "今天下班太累了，8点吧"):
+        assert not reminder_time_passed("past_or_unresolved", msg), msg
+    assert not reminder_time_passed("past_or_unresolved", "每周早上9点提醒我", "weekly")
+    assert reminder_time_passed("expired_before_processing", "15秒后提醒我")
+    assert not reminder_time_passed("no_expression", "早上8点")

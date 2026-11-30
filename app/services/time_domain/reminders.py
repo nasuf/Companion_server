@@ -7,7 +7,6 @@ import re
 
 _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
-_BARE_CLOCK = re.compile(r"\s*(\d{1,2})[点时](?:\d{1,2}分?)?")
 # 明天，10点叫我: a day word and its clock split by a comma read as one time.
 _DAY_COMMA_CLOCK = re.compile(
     r"(大后天|后天|明天|今天|今晚|明早|明晚)[\s，,、]+"
@@ -33,31 +32,11 @@ def colon_clock_to_words(text: str) -> str:
     return _COLON_CLOCK.sub(word, text)
 
 
-def _clock_span(query, text: str) -> str | None:
+def _clock_only(query, text: str) -> bool:
     binding = query.binding or {}
     spans = binding.get("spans", [])
-    if binding.get("decision") != "single_expression" or len(spans) != 1:
-        return None
-    return text[spans[0]["start"]:spans[0]["end"]]
-
-
-def _clock_only(query, text: str) -> bool:
-    span = _clock_span(query, text)
-    return span is not None and bool(_CLOCK_ONLY.fullmatch(span))
-
-
-def _evening_reading(query, text: str):
-    """A bare 1–11 o'clock without 上午/下午 whose morning reading has passed.
-
-    At 14:00, "9点提醒我" means 21:00 today, not a reminder already gone.
-    Returns the 12-hour-later time, or None when the clock carries a period or
-    a date, or is 12 or later.
-    """
-    span = _clock_span(query, text)
-    match = _BARE_CLOCK.fullmatch(span or "")
-    if not match or not 1 <= int(match[1]) <= 11:
-        return None
-    return query.expressions[0].start + timedelta(hours=12)
+    return (binding.get("decision") == "single_expression" and len(spans) == 1
+            and bool(_CLOCK_ONLY.fullmatch(text[spans[0]["start"]:spans[0]["end"]])))
 
 
 def _weekday_variants(text: str, now: datetime) -> list[str] | None:
@@ -126,9 +105,6 @@ def precise_reminder_time(
         start = query.expressions[0].start
         if start > now:
             return True, start
-        evening = _evening_reading(query, candidate) if recurrence == "once" else None
-        if evening is not None and evening > now:
-            return True, evening
         if recurrence == "daily" and _clock_only(query, candidate):
             # Only an undated daily wall-clock rolls forward. Explicit dates,
             # elapsed offsets and delayed execution never acquire a new target.

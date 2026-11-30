@@ -36,6 +36,7 @@ def test_daily_next_occurrence(hour, day, text):
 @pytest.mark.parametrize(
     "text,recurrence",
     [
+        ("8点提醒我", "once"),
         ("早上8点提醒我", "once"),
         ("今天8点每天提醒我", "daily"),
         ("昨天8点每天提醒我", "daily"),
@@ -52,19 +53,6 @@ def test_no_roll_for_once_or_explicit_date(text, recurrence):
         recurrence=recurrence,
     )
     assert not r.targets
-
-
-def test_a_bare_morning_clock_already_passed_reads_as_this_evening():
-    # At 10:00 "8点提醒我" means 20:00; 早上8点 and 12点 or later never shift.
-    source = datetime(2026, 10, 31, 10, tzinfo=BJ)
-    r = reminders.resolve_reminder_targets(
-        "8点提醒我", statement_at=source, statement_end_at=source, now=source)
-    assert r.targets == (datetime(2026, 10, 31, 20, tzinfo=BJ),)
-    assert not reminders.resolve_reminder_targets(
-        "早上8点提醒我", statement_at=source, statement_end_at=source, now=source).targets
-    afternoon = datetime(2026, 10, 31, 13, tzinfo=BJ)
-    assert not reminders.resolve_reminder_targets(
-        "12点提醒我", statement_at=afternoon, statement_end_at=afternoon, now=afternoon).targets
 
 
 def test_daily_expired_in_queue_is_not_shifted_to_tomorrow():
@@ -256,3 +244,16 @@ def test_ambiguous_or_duration_words_are_not_minutes():
 
     assert normalize_clock_words("八点五") == "8点五"
     assert normalize_clock_words("一刻钟后") == "一刻钟后"
+    # Review of 0db431c6: counters after the numerals are not minutes.
+    for text, expected in (("第九点十五条", "第9点十五条"), ("九点十五块钱", "9点十五块钱"),
+                           ("两点五十岁", "2点五十岁"), ("九点二十几", "9点二十几"),
+                           ("3点十几分", "3点十几分"), ("九点三十号", "9点三十号")):
+        assert normalize_clock_words(text) == expected, text
+
+
+@pytest.mark.parametrize("text", ["8点上班，提醒我", "我9点起床，提醒我", "30号9点提醒我", "改到9点"])
+def test_a_passed_bare_clock_is_never_moved_to_the_evening(text):
+    # Review of 0db431c6: an evening reading moved 上班/起床 and dated clocks.
+    source = datetime(2026, 11, 30, 14, tzinfo=BJ)
+    assert not reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source).targets
