@@ -796,6 +796,26 @@ async def _handle_pending_update_reminder_content(
 # ═══════════════════════════════════════════════════════════════════
 
 
+async def _keep_after_passed_time(ctx, summary: str, recurrence, prior_misses: int) -> None:
+    """The answer named a time that has already passed.
+
+    The main reply tells the user and may offer another time (user decision
+    2026-11-30), so the request stays pending within the same miss limit.
+    """
+    from app.services.chat.intent_handlers import note_reminder_time_passed
+
+    misses = prior_misses + 1
+    if misses < PENDING_REMINDER_MAX_MISSES:
+        from app.services.memory.interaction.deletion import save_pending_action
+        await save_pending_action(
+            ctx.conversation_id, action="set_reminder",
+            summary=summary[:200], recurrence=recurrence, misses=misses,
+        )
+    else:
+        await clear_pending_deletion(ctx.conversation_id)
+    note_reminder_time_passed(ctx.response_diagnostics, summary)
+
+
 async def _handle_pending_set_reminder(
     user_message: str,
     pending: dict,
@@ -941,12 +961,15 @@ async def _handle_pending_set_reminder(
     # 防无限反问 loop, 直接清 pending + 提示让用户重新说.
     if occur_time is None:
         from app.services.chat.intent_handlers import (
-            AMBIGUOUS_REMINDER_REPLY, EXPIRED_REMINDER_REASONS, EXPIRED_REMINDER_REPLY,
+            AMBIGUOUS_REMINDER_REPLY, note_reminder_time_passed, reminder_time_passed,
         )
 
+        if reminder_time_passed(resolution.reason, answer):
+            # The main reply says the time has passed; nothing is set.
+            await _keep_after_passed_time(ctx, summary, recurrence, prior_misses)
+            return
         await clear_pending_deletion(ctx.conversation_id)
-        reply = (EXPIRED_REMINDER_REPLY if resolution.reason in EXPIRED_REMINDER_REASONS
-                 else AMBIGUOUS_REMINDER_REPLY if resolution.reason == "ambiguous_statement_interval"
+        reply = (AMBIGUOUS_REMINDER_REPLY if resolution.reason == "ambiguous_statement_interval"
                  else "嗯, 这个时间不太明确, 先不记了, 你想清楚再跟我说哈~")
         logger.info(
             f"[SET-REMINDER-PENDING] time expression but no future occur_time "
@@ -1019,9 +1042,8 @@ async def _handle_pending_set_reminder(
             f"when={when_text!r} summary={summary[:30]!r}"
         )
     elif time_diagnostics["reason"] == "expired_before_write":
-        from app.services.chat.intent_handlers import EXPIRED_REMINDER_REPLY
-
-        reply = EXPIRED_REMINDER_REPLY
+        await _keep_after_passed_time(ctx, summary, recurrence, prior_misses)
+        return
     else:
         reply = "诶, 这边记的时候出了点小问题, 你再跟我说一遍吧~"
         logger.warning(

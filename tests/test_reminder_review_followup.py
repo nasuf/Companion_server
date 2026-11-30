@@ -36,7 +36,7 @@ def test_daily_next_occurrence(hour, day, text):
 @pytest.mark.parametrize(
     "text,recurrence",
     [
-        ("8点提醒我", "once"),
+        ("早上8点提醒我", "once"),
         ("今天8点每天提醒我", "daily"),
         ("昨天8点每天提醒我", "daily"),
         ("2026年10月30日8点每天提醒我", "daily"),
@@ -52,6 +52,19 @@ def test_no_roll_for_once_or_explicit_date(text, recurrence):
         recurrence=recurrence,
     )
     assert not r.targets
+
+
+def test_a_bare_morning_clock_already_passed_reads_as_this_evening():
+    # At 10:00 "8点提醒我" means 20:00; 早上8点 and 12点 or later never shift.
+    source = datetime(2026, 10, 31, 10, tzinfo=BJ)
+    r = reminders.resolve_reminder_targets(
+        "8点提醒我", statement_at=source, statement_end_at=source, now=source)
+    assert r.targets == (datetime(2026, 10, 31, 20, tzinfo=BJ),)
+    assert not reminders.resolve_reminder_targets(
+        "早上8点提醒我", statement_at=source, statement_end_at=source, now=source).targets
+    afternoon = datetime(2026, 10, 31, 13, tzinfo=BJ)
+    assert not reminders.resolve_reminder_targets(
+        "12点提醒我", statement_at=afternoon, statement_end_at=afternoon, now=afternoon).targets
 
 
 def test_daily_expired_in_queue_is_not_shifted_to_tomorrow():
@@ -219,3 +232,27 @@ async def test_equal_clock_partial_failure_not_lost(io, monkeypatch):
     d = io.ctx.response_diagnostics["reminder_direct_time"]
     assert d["created_count"] == 1 and d["target_count"] == 2
     assert d["created_targets"] == d["failed_targets"] == [target.isoformat()]
+
+
+@pytest.mark.parametrize("text,hour,minute", [
+    ("晚上八点一刻提醒我", 20, 15),
+    ("晚上九点三刻提醒我", 21, 45),
+    ("晚上九点四十五提醒我", 21, 45),
+    ("晚上十点十五提醒我", 22, 15),
+    ("明天，10点叫我", 10, 0),
+    ("明天,早上10点叫我", 10, 0),
+])
+def test_spoken_minutes_and_a_day_split_from_its_clock(text, hour, minute):
+    # B01.09: minutes were dropped (八点一刻 → 20:00) and 明天，10点 read as 00:00.
+    source = datetime(2026, 10, 31, 14, tzinfo=BJ)
+    r = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source)
+    [target] = r.targets
+    assert (target.hour, target.minute) == (hour, minute)
+
+
+def test_ambiguous_or_duration_words_are_not_minutes():
+    from app.services.time_domain.parser import normalize_clock_words
+
+    assert normalize_clock_words("八点五") == "8点五"
+    assert normalize_clock_words("一刻钟后") == "一刻钟后"

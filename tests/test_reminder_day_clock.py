@@ -123,12 +123,9 @@ async def test_direct_reminder_creates_exactly_the_stated_triggers(received_at, 
     assert status == "scheduled" and sorted(upserts) == expected
 
 
-async def test_direct_reminder_for_a_passed_time_asks_instead_of_scheduling():
-    from app.services.memory.interaction import deletion
-
-    with patch.object(deletion, "save_pending_action", new_callable=AsyncMock) as saved:
-        status, upserts = await _direct("今天早上8点提醒我", AFTERNOON)
-    assert status == "asked" and upserts == [] and saved.await_count == 1
+async def test_direct_reminder_for_a_passed_time_is_left_to_the_main_reply():
+    status, upserts = await _direct("今天早上8点提醒我", AFTERNOON)
+    assert status == "passed" and upserts == []
 
 
 async def _pending(message, now):

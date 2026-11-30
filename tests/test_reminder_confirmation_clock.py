@@ -119,6 +119,8 @@ def handler_io(monkeypatch):
     create = AsyncMock(return_value="m-1")
     monkeypatch.setattr(scheduling, "create_user_reminder", create)
     monkeypatch.setattr(preflight, "clear_pending_deletion", AsyncMock())
+    from app.services.memory.interaction import deletion
+    monkeypatch.setattr(deletion, "save_pending_action", AsyncMock())
     monkeypatch.setattr(
         preflight, "record_confirm_reply", AsyncMock(return_value="记好啦")
     )
@@ -253,6 +255,8 @@ async def test_real_graph_passes_persisted_clock_and_saves_diagnostics(monkeypat
     )
     monkeypatch.setattr(preflight, "_now_corrected", lambda: PROCESSING)
     monkeypatch.setattr(preflight, "clear_pending_deletion", AsyncMock())
+    from app.services.memory.interaction import deletion
+    monkeypatch.setattr(deletion, "save_pending_action", AsyncMock())
     monkeypatch.setattr(
         preflight, "record_confirm_reply", AsyncMock(return_value="记好啦")
     )
@@ -332,14 +336,17 @@ async def test_handler_unrelated_message_continues_normal_chat(handler_io, monke
     assert handler_io.ctx.response_diagnostics["reminder_pending"]["status"] == "awaiting_time"
 
 
-async def test_expired_answer_says_the_time_has_passed(handler_io):
-    from app.services.chat.intent_handlers import EXPIRED_REMINDER_REPLY
-
+async def test_expired_answer_is_left_to_the_main_reply(handler_io):
     # Received 15 minutes and more before processing: the target has passed.
     handler_io.ctx.turn_clock = clock_for(PROCESSING - timedelta(minutes=16))
     await invoke(handler_io, "15分钟后")
     handler_io.create.assert_not_awaited()
-    assert handler_io.ctx.last_short_circuit_reply == EXPIRED_REMINDER_REPLY
+    assert not handler_io.ctx.stopped
+    handler_io.ctx.short_circuit_fn.assert_not_awaited()
+    # The request waits for another time; the main reply may offer one.
+    from app.services.memory.interaction import deletion
+    assert deletion.save_pending_action.await_args.kwargs["misses"] == 1
+    assert handler_io.ctx.response_diagnostics["reminder_pending"]["status"] == "time_passed"
 
 
 async def test_unclear_answer_keeps_the_unclear_reply(handler_io):

@@ -71,7 +71,7 @@ async def test_direct_targets_follow_source_not_processing(
 async def test_expired_is_not_shifted(io, message, reason):
     assert (await ih._direct_create_reminder(user_message=message, ctx=io.ctx))[
         0
-    ] == "failed"
+    ] == "passed"
     io.persist.assert_not_awaited()
     assert io.ctx.response_diagnostics["reminder_direct_time"]["reason"] == reason
 
@@ -109,7 +109,7 @@ async def test_workspace_latency_cannot_make_expired_write(io, monkeypatch):
     )
     assert (
         await ih._direct_create_reminder(user_message="15分钟后提醒我", ctx=io.ctx)
-    )[0] == "failed"
+    )[0] == "passed"
     assert (
         io.ctx.response_diagnostics["reminder_direct_time"]["reason"]
         == "expired_before_write"
@@ -244,8 +244,15 @@ async def test_expired_direct_reminder_says_the_time_has_passed(io, monkeypatch)
 
     io.ctx.finalize = final
     monkeypatch.setattr(ih, "record_confirm_reply", AsyncMock())
+    from app.services.memory.interaction import deletion
+
+    saved = AsyncMock()
+    monkeypatch.setattr(deletion, "save_pending_action", saved)
     handled, gen = await ih.handle_record_request("15秒后提醒我", io.ctx)
-    events = [e async for e in gen]
-    assert handled and events[0]["kind"] == "record_request_failed"
-    assert events[0]["text"] == ih.EXPIRED_REMINDER_REPLY
+    # The main reply says the time has passed (user decision 2026-11-30) and
+    # the request waits for another time.
+    assert handled is False and gen is None
+    assert saved.await_args.kwargs["action"] == "set_reminder"
+    assert io.ctx.response_diagnostics["reminder_pending"] == {
+        "status": "time_passed", "summary": "15秒后提醒我"}
     io.persist.assert_not_awaited()

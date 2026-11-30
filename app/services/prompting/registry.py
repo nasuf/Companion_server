@@ -52,6 +52,7 @@ from app.services.prompting.defaults import (
     CHAT_RED_PACKET_USER_MESSAGE_PROMPT,
     CHAT_GIFT_REPLY_PROMPT,
     CHAT_REMINDER_PENDING_PROMPT,
+    CHAT_REMINDER_TIME_PASSED_PROMPT,
     CHAT_GIFT_USER_MESSAGE_PROMPT,
     CHAT_AI_MOOD_SECTION_PROMPT,
     CHAT_EXPRESSION_HABITS_SECTION_PROMPT,
@@ -685,6 +686,13 @@ PROMPT_DEFINITIONS = [
         "【工程扩展】用户要过提醒、但还没给出具体时间时注入主回复，避免模型承诺"
         "一个并不存在的提醒。运行时注入 {summary}（用户原话）。",
         CHAT_REMINDER_PENDING_PROMPT,
+        required_vars=("summary",),
+    ),
+    PromptDefinition(
+        "chat.reminder_time_passed", "提醒时间已过", "聊天热路径", "提醒",
+        "【工程扩展】用户要设的提醒时间已经过去、没有设上时注入主回复，由主回复"
+        "自然地告诉用户，而不是发固定话术。运行时注入 {summary}（用户原话）。",
+        CHAT_REMINDER_TIME_PASSED_PROMPT,
         required_vars=("summary",),
     ),
     PromptDefinition(

@@ -139,6 +139,13 @@ def normalize_clock_words(text: str) -> str:
                   lambda m: str(_parse_cn_number(m[1])) + m[2], text)
     text = re.sub(r"(?<=[点时])([零一二三四五六七八九十两]{1,3})分",
                   lambda m: str(_parse_cn_number(m[1])) + "分", text)
+    # 九点四十五 / 十点十五: spoken minutes without 分. Two or more numerals with
+    # a 十, so 八点五 (8:05 or 8:50?) stays unread.
+    text = re.sub(r"(?<=\d[点时])([一二三四五]?十[一二三四五六七八九]?)(?![分秒钟个天点时\d])",
+                  lambda m: f"{_parse_cn_number(m[1])}分", text)
+    # 八点一刻 → 8点15分; 一刻钟 is a duration, not a clock reading.
+    text = re.sub(r"(?<=[点时])一刻(?!钟)", "15分", text)
+    text = re.sub(r"(?<=[点时])三刻(?!钟)", "45分", text)
     return re.sub(r"(?<=[点时])半", "30分", text)
 
 _MONTH_MAP = [("这个月", 0), ("上个月", -1), ("下个月", 1)]

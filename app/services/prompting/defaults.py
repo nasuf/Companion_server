@@ -313,6 +313,13 @@ CHAT_REMINDER_PENDING_PROMPT = (
     "如果话题合适，自然地问一句具体几点，对方说出时间后才会真的设上。"
 )
 
+CHAT_REMINDER_TIME_PASSED_PROMPT = (
+    "对方刚才想让你提醒：{summary}\n"
+    "但说的那个时间已经过去了，这个提醒没有设上。"
+    "像平常聊天一样自然地告诉对方这个点已经过了，不要说「已设好」「到点喊你」这类话，"
+    "也不要用通知式的口吻；如果对方可能还需要，顺口问一句要不要换个时间。"
+)
+
 CHAT_RED_PACKET_USER_MESSAGE_PROMPT = (
     "用户刚刚给你发了一个红包，金额 {ticket_amount} 钞票"
     "（对你来说相当于 {agent_value_yuan} 元人民币的心意）。"

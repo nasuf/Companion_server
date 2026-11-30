@@ -517,6 +517,21 @@ async def _build_reminder_pending_section(
     return _PromptBody(body, "chat.reminder_pending")
 
 
+async def _build_reminder_time_passed_section(
+    pending: dict[str, Any] | None,
+) -> _PromptBody | None:
+    """A requested reminder whose time had already passed: nothing was set."""
+    if not pending or pending.get("status") != "time_passed":
+        return None
+    tpl = await _get_optional_prompt("chat.reminder_time_passed")
+    if tpl is None:
+        return None
+    body = render_template(tpl, {"summary": str(pending.get("summary") or "")[:120]})
+    if not _has_prompt_body(body):
+        return None
+    return _PromptBody(body, "chat.reminder_time_passed")
+
+
 async def _build_gift_section(
     context: dict[str, Any] | None,
     intimacy_stage: str | None,
@@ -1166,6 +1181,18 @@ async def build_system_prompt(
         )
     else:
         _record_skipped_section(diagnostics, "提醒状态")
+
+    time_passed = await _build_reminder_time_passed_section(reminder_pending)
+    if time_passed:
+        _append_section(
+            sections,
+            components,
+            "提醒时间已过",
+            time_passed.body,
+            prompt_key=time_passed.prompt_key,
+        )
+    else:
+        _record_skipped_section(diagnostics, "提醒时间已过")
 
     gift = await _build_gift_section(gift_context, intimacy_stage)
     if gift:

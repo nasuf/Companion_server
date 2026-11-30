@@ -389,50 +389,48 @@ async def test_pending_update_reminder_content_accepts_raw_text_after_single_cho
 
 
 @pytest.mark.asyncio
-async def test_pending_set_reminder_branch_fuzzy_no_reask():
-    """分支 3: 用户给了钟点但解析不出未来时刻 → 清 pending + 提示放弃
-    (不无限反问 loop). 不带钟点的 "过会儿再说吧" 算一次 miss, 见上面的测试."""
-    from app.services.chat.preflight import resolve_pending_deletion
+async def test_pending_set_reminder_branch_time_passed_goes_to_main_reply():
+    """分支 3: 用户给的钟点已经过了 → 清 pending, 不发固定话术, 交给主回复
+    自然地说 (用户决定 2026-11-30)。不带钟点的话算一次 miss, 见上面的测试。"""
+    from app.services.chat.preflight import PENDING_REMINDER_MAX_MISSES, resolve_pending_deletion
 
     ctx = _make_preflight_ctx()
+    ctx.response_diagnostics = {}
     cleared = []
 
     async def _load(*_args, **_kw):
-        return {
-            "action": "set_reminder",
-            "summary": "提醒我喝水",
-            "candidates": [],
-            "new_time": None,
-        }
+        return {"action": "set_reminder", "summary": "提醒我喝水",
+                "candidates": [], "new_time": None}
 
     async def _clear(conv_id):
         cleared.append(conv_id)
 
-    # parse 返回有 event_times 但都不是 future, parse_loose_offset 也返 None
-    fake_parsed = SimpleNamespace(
-        event_times=[
-            SimpleNamespace(
-                start=datetime.now(_TZ) - timedelta(hours=1),
-                is_future=False,
-            ),
-        ],
-    )
+    saved = []
+
+    async def _save(conv_id, **kwargs):
+        saved.append(kwargs)
 
     with (
         patch("app.services.chat.preflight.load_pending_action", side_effect=_load),
         patch("app.services.chat.preflight.clear_pending_deletion", side_effect=_clear),
-        patch("app.services.schedule_domain.time_parser.parse_with_statement_time",
-              return_value=fake_parsed),
-        patch("app.services.schedule_domain.time_parser.parse_loose_offset", return_value=None),
+        patch("app.services.memory.interaction.deletion.save_pending_action", side_effect=_save),
     ):
-        events = []
-        async for evt in resolve_pending_deletion("等三点再说吧", ctx):
-            events.append(evt)
+        events = [e async for e in resolve_pending_deletion("昨天9点", ctx)]
+        assert events == [] and ctx.stopped is False
+        assert cleared == [] and saved[-1]["misses"] == 1, "等用户换个时间"
+        # The miss limit still ends it: no endless loop.
+        ctx2 = _make_preflight_ctx()
+        ctx2.response_diagnostics = {}
+        _orig = _load
 
-    assert cleared == ["c1"], "模糊时间也必须清 pending (防无限 loop)"
-    assert ctx.stopped is True, "应 stop 并发出 '先不记' 提示"
-    assert ctx.last_short_circuit_reply
-    assert "不明确" in ctx.last_short_circuit_reply or "想清楚" in ctx.last_short_circuit_reply
+        async def _load_last(*a, **k):
+            return {**(await _orig()), "misses": PENDING_REMINDER_MAX_MISSES - 1}
+
+        with patch("app.services.chat.preflight.load_pending_action", side_effect=_load_last):
+            [e async for e in resolve_pending_deletion("昨天9点", ctx2)]
+        assert cleared == ["c1"]
+    assert ctx.response_diagnostics["reminder_pending"] == {
+        "status": "time_passed", "summary": "提醒我喝水"}
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1199,3 +1197,71 @@ async def test_pending_set_reminder_reads_the_clock_beside_a_rest_day_and_skips_
     for call in created:
         local = call["occur_time"].astimezone(timezone(timedelta(hours=8)))
         assert (local.hour, local.minute) == (7, 0)
+
+
+@pytest.mark.asyncio
+async def test_main_prompt_says_a_passed_reminder_time_naturally():
+    """B01.09: a passed time is told by the main reply, not a fixed notice."""
+    from app.services.chat import prompt_builder
+
+    async def _prompt(key):
+        from app.services.prompting.registry import PROMPT_DEFINITION_MAP
+        return PROMPT_DEFINITION_MAP[key].default_text
+
+    passed = {"status": "time_passed", "summary": "早上8点提醒我吃药"}
+    with patch.object(prompt_builder, "_get_optional_prompt", side_effect=_prompt):
+        section = await prompt_builder._build_reminder_time_passed_section(passed)
+        assert await prompt_builder._build_reminder_pending_section(passed) is None
+    assert section.prompt_key == "chat.reminder_time_passed"
+    assert "早上8点提醒我吃药" in section.body and "已经过去" in section.body
+    assert await prompt_builder._build_reminder_time_passed_section(
+        {"status": "awaiting_time", "summary": "x"}) is None
+    with patch.object(prompt_builder, "_get_optional_prompt", AsyncMock(return_value=None)):
+        assert await prompt_builder._build_reminder_time_passed_section(passed) is None
+    with patch.object(prompt_builder, "_get_optional_prompt", AsyncMock(return_value="   ")):
+        assert await prompt_builder._build_reminder_time_passed_section(passed) is None
+
+
+@pytest.mark.asyncio
+async def test_build_system_prompt_carries_the_time_passed_section():
+    from app.services.chat.prompt_builder import build_system_prompt
+    from app.services.prompting.registry import PROMPT_DEFINITION_MAP
+
+    async def _prompt_text(key, *args, **kwargs):
+        definition = PROMPT_DEFINITION_MAP.get(key)
+        return definition.default_text if definition else ""
+
+    with (
+        patch("app.services.chat.prompt_builder.get_prompt_text", AsyncMock(side_effect=_prompt_text)),
+        patch("app.services.chat.prompt_builder.get_prompt_text_or_default",
+              AsyncMock(side_effect=_prompt_text)),
+    ):
+        passed = await build_system_prompt(
+            agent=SimpleNamespace(name="小伴", values={"gender": "female"}),
+            reminder_pending={"status": "time_passed", "summary": "早上8点提醒我吃药"},
+            diagnostics={},
+        )
+    assert "## 提醒时间已过" in passed and "早上8点提醒我吃药" in passed
+    assert "## 提醒状态" not in passed
+
+
+def test_note_reminder_time_passed_tolerates_missing_diagnostics():
+    from app.services.chat.intent_handlers import note_reminder_time_passed
+
+    note_reminder_time_passed(None, "x")  # no diagnostics: nothing to record
+
+
+@pytest.mark.asyncio
+async def test_passed_direct_reminder_still_reaches_the_main_reply_when_pending_save_fails():
+    from app.services.chat import intent_handlers as ih
+
+    ctx = _make_short_circuit_ctx()
+    ctx.response_diagnostics = {}
+    with (
+        patch.object(ih, "_direct_create_reminder", AsyncMock(return_value=("passed", None))),
+        patch("app.services.memory.interaction.deletion.save_pending_action",
+              AsyncMock(side_effect=RuntimeError("redis down"))),
+    ):
+        handled, gen = await ih.handle_record_request("早上8点提醒我吃药", ctx)
+    assert handled is False and gen is None
+    assert ctx.response_diagnostics["reminder_pending"]["status"] == "time_passed"

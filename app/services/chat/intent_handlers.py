@@ -1076,7 +1076,23 @@ async def handle_crisis_followup(
 # A stated time that passed before it could be written. Saying "unclear" or
 # "something went wrong" would misdescribe what the user said.
 EXPIRED_REMINDER_REASONS = frozenset({"expired_before_processing", "expired_before_write"})
-EXPIRED_REMINDER_REPLY = "刚才说的那个时间已经过了，这条先没记上，你再完整说一次想几点提醒吧~"
+
+
+def note_reminder_time_passed(diagnostics: dict | None, summary: str) -> None:
+    """Tell the main reply that the asked-for time has passed and nothing was set.
+
+    The user decided (2026-11-30) that a passed time is said naturally by the
+    main reply, not answered with a fixed notice.
+    """
+    if diagnostics is not None:
+        diagnostics["reminder_pending"] = {"status": "time_passed", "summary": summary[:120]}
+
+
+def reminder_time_passed(reason: str, message: str) -> bool:
+    """The message named a clock or an offset, and that moment is already gone."""
+    return reason in EXPIRED_REMINDER_REASONS or (
+        reason == "past_or_unresolved" and has_clock_or_offset(message)
+    )
 AMBIGUOUS_REMINDER_REPLY = "这几条消息里的时间我还没对齐，这条先没记上。请把提醒事项和具体时间放在同一条消息里再告诉我吧~"
 
 
@@ -1363,7 +1379,9 @@ async def _direct_create_reminder(
     if ctx.response_diagnostics is not None:
         ctx.response_diagnostics["reminder_direct_time"] = time_diagnostics
     occur_times = list(resolution.targets)
-    if resolution.reason in {"expired_before_processing", "invalid_statement_interval",
+    if reminder_time_passed(resolution.reason, user_message):
+        return ("passed", None)
+    if resolution.reason in {"invalid_statement_interval",
                              "missing_statement_clock", "ambiguous_statement_interval",
                              "invalid_execution_clock", "invalid_expression"}:
         return ("failed", None)
@@ -1411,7 +1429,7 @@ async def _direct_create_reminder(
 
     if any(target <= _now_corrected() for target in occur_times):
         time_diagnostics["reason"] = "expired_before_write"
-        return ("failed", None)
+        return ("passed", None)
 
     # 每个 occur_time 各建一条 (memory + trigger). 多条时并发建 (gather), N=1 也走
     # 同一路径无副作用. summary 第一人称 ("我让 AI 提醒") 让用户在记忆面板看到时
@@ -2169,6 +2187,21 @@ async def handle_record_request(
             ctx.consumed_full_message = True
             return True, ctx.finalize(reply, kind="record_request_ask_time")
 
+        if status == "passed":
+            # The main reply says it naturally and may offer another time; the
+            # pending action catches that answer. Nothing was set.
+            from app.services.memory.interaction.deletion import save_pending_action
+
+            note_reminder_time_passed(ctx.response_diagnostics, user_message)
+            try:
+                await save_pending_action(
+                    ctx.conversation_id, action="set_reminder",
+                    summary=user_message[:200], recurrence=_detect_recurrence(user_message),
+                )
+            except Exception as e:
+                logger.warning(f"[RECORD-REQ] save_pending_action after passed time failed: {e}")
+            return False, None
+
         if status == "failed":
             # Never confirm a reminder that will not fire.
             diagnostic = (ctx.response_diagnostics or {}).get("reminder_direct_time", {})
@@ -2183,8 +2216,6 @@ async def handle_record_request(
                 # ones that worked must not be re-added.
                 reply = (f"只设好了{_when('created_targets')}的提醒，"
                          f"{_when('failed_targets')}的没设上，这个你再单独跟我说一次吧~")
-            elif diagnostic.get("reason") in EXPIRED_REMINDER_REASONS:
-                reply = EXPIRED_REMINDER_REPLY
             elif diagnostic.get("reason") == "ambiguous_statement_interval":
                 reply = AMBIGUOUS_REMINDER_REPLY
             else:

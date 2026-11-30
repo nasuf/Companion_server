@@ -7,6 +7,12 @@ import re
 
 _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]")
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
+_BARE_CLOCK = re.compile(r"\s*(\d{1,2})[点时](?:\d{1,2}分?)?")
+# 明天，10点叫我: a day word and its clock split by a comma read as one time.
+_DAY_COMMA_CLOCK = re.compile(
+    r"(大后天|后天|明天|今天|今晚|明早|明晚)[\s，,、]+"
+    r"(?=(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时])"
+)
 # 7:00 / 07：30. Only a whole clock: not part of a ratio, score or longer number.
 _COLON_CLOCK = re.compile(r"(?<![\d:：])([01]?\d|2[0-3])[:：]([0-5]\d)(?![\d:：])")
 # Scores, odds and media positions share the clock shape. Checked over a short
@@ -27,11 +33,31 @@ def colon_clock_to_words(text: str) -> str:
     return _COLON_CLOCK.sub(word, text)
 
 
-def _clock_only(query, text: str) -> bool:
+def _clock_span(query, text: str) -> str | None:
     binding = query.binding or {}
     spans = binding.get("spans", [])
-    return (binding.get("decision") == "single_expression" and len(spans) == 1
-            and bool(_CLOCK_ONLY.fullmatch(text[spans[0]["start"]:spans[0]["end"]])))
+    if binding.get("decision") != "single_expression" or len(spans) != 1:
+        return None
+    return text[spans[0]["start"]:spans[0]["end"]]
+
+
+def _clock_only(query, text: str) -> bool:
+    span = _clock_span(query, text)
+    return span is not None and bool(_CLOCK_ONLY.fullmatch(span))
+
+
+def _evening_reading(query, text: str):
+    """A bare 1–11 o'clock without 上午/下午 whose morning reading has passed.
+
+    At 14:00, "9点提醒我" means 21:00 today, not a reminder already gone.
+    Returns the 12-hour-later time, or None when the clock carries a period or
+    a date, or is 12 or later.
+    """
+    span = _clock_span(query, text)
+    match = _BARE_CLOCK.fullmatch(span or "")
+    if not match or not 1 <= int(match[1]) <= 11:
+        return None
+    return query.expressions[0].start + timedelta(hours=12)
 
 
 def _weekday_variants(text: str, now: datetime) -> list[str] | None:
@@ -100,6 +126,9 @@ def precise_reminder_time(
         start = query.expressions[0].start
         if start > now:
             return True, start
+        evening = _evening_reading(query, candidate) if recurrence == "once" else None
+        if evening is not None and evening > now:
+            return True, evening
         if recurrence == "daily" and _clock_only(query, candidate):
             # Only an undated daily wall-clock rolls forward. Explicit dates,
             # elapsed offsets and delayed execution never acquire a new target.
@@ -144,11 +173,12 @@ def resolve_reminder_targets(
     """
     from app.services.time_domain.timestamps import parse_time
     from app.services.time_domain.parser import (
+        normalize_clock_words,
         parse_loose_offset,
         parse_with_statement_time,
     )
 
-    message = colon_clock_to_words(message)
+    message = _DAY_COMMA_CLOCK.sub(r"\1", normalize_clock_words(colon_clock_to_words(message)))
     anchor, end, execution = map(parse_time, (statement_at, statement_end_at, now))
     if execution is None:
         return ReminderTargets(True, (), "invalid_execution_clock")
