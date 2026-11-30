@@ -37,6 +37,9 @@ async def test_source_clock_survives_real_storage_and_failed_creation_never_conf
     )
     monkeypatch.setattr(preflight, "_now_corrected", lambda: now)
     monkeypatch.setattr(preflight, "clear_pending_deletion", AsyncMock())
+    from app.services.memory.interaction import deletion
+
+    monkeypatch.setattr(deletion, "save_pending_action", AsyncMock())
     monkeypatch.setattr(
         preflight, "record_confirm_reply", AsyncMock(return_value="记好啦")
     )
@@ -90,7 +93,8 @@ async def test_source_clock_survives_real_storage_and_failed_creation_never_conf
                 text, {"summary": "合成提醒时间"}, ctx
             )
         ]
-        assert len(events) == 1 and ctx.stopped
+        # A passed time is left to the main reply (B01.09); everything else short-circuits.
+        assert (not events and not ctx.stopped) if mode == "expired" else (len(events) == 1 and ctx.stopped)
         triggers = await db.timetrigger.find_many(where={"userId": uid})
         diag = ctx.response_diagnostics["reminder_confirmation_time"]
         if mode == "success":

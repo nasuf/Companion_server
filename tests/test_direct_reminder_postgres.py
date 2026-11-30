@@ -91,7 +91,8 @@ async def test_direct_clock_and_trigger_are_consistent_in_sql(
             )
             assert row.recurrence == triggers[0].actionData["recurrence"] == ("daily" if mode == "daily" else "once")
         else:
-            assert status == "failed" and not triggers
+            # A passed time is told by the main reply (B01.09), never written.
+            assert status == ("passed" if mode == "expired" else "failed") and not triggers
             if mode != "trigger_failure":
                 assert await db.usermemory.count(where={"userId": uid}) == before
     finally:
