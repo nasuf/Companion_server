@@ -450,6 +450,9 @@ def resolve_temporal_query(
                 )
             ):
                 delta = day.start.date() - stamp.astimezone(zone).date()
+                if re.search(r"(?:晚上|夜里)\s*[0-5][点时]", part.original_text):
+                    # 昨晚1点 is after yesterday's midnight: today 01:00 (B01.10).
+                    delta += timedelta(days=1)
                 bound_range = part.start + delta, part.end + delta
                 end_boundary = part.end_boundary
                 decision = "adjacent_day_time"

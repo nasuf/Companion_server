@@ -9,7 +9,7 @@ _YEARLESS_DATE = re.compile(r"(?<![\d年])(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]
 _CLOCK_ONLY = re.compile(r"(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时](?:\d{1,2}分?)?")
 # 明天，10点叫我: a day word and its clock split by a comma read as one time.
 _DAY_COMMA_CLOCK = re.compile(
-    r"(大后天|后天|明天|今天|今晚|明早|明晚)[\s，,、]+"
+    r"((?:大后天|后天|明天|今天|今晚|明早|明晚)(?:早上|早晨|上午|中午|下午|晚上|傍晚)?)[\s，,、]+"
     r"(?=(?:凌晨|早上|早晨|上午|中午|下午|晚上|夜里|傍晚)?\s*\d{1,2}[点时])"
 )
 # 7:00 / 07：30. Only a whole clock: not part of a ratio, score or longer number.
@@ -167,10 +167,73 @@ def passed_clock(message: str, *, statement_at: datetime | None) -> bool:
     if (clock is None or not _REQUEST_AFTER_CLOCK.match(rest)
             or _NOT_THE_REQUEST.search(rest)):
         return False
-    if clock[1] in {"晚上", "傍晚"} and int(clock[2]) < 6:
+    if clock[1] == "晚上" and int(clock[2]) < 6:
         return False  # 晚上1点 is after midnight
     start, local_now = query.expressions[0].start, statement_at.astimezone(_TZ)
     return start.astimezone(_TZ).date() == local_now.date() and start <= statement_at
+
+
+# The request itself. 叫 alone is too broad (叫外卖); only 叫我/叫醒 ask for a reminder.
+_REQUEST_VERB = re.compile(r"提醒|叫我|叫醒|喊我")
+_CLOCK_WORD = re.compile(r"\d{1,2}[点时]|\d+\s*(?:分钟|小时)")
+_CLAUSE_BREAK = re.compile(r"[，,；;。！!]")
+_DAY_WORD = re.compile(r"大后天|后天|明天|今天")
+# "我8点上班": a clock stated as one's schedule, not a request (8点吃药，9点开会提醒我 is two).
+_SCHEDULE_NARRATION = re.compile(
+    r"\s*[我你]?\s*(?:就|要|得|才|一般|都)?\s*"
+    r"(?:上班|下班|上学|放学|上课|下课|起床|起|睡觉|睡|到岗|打卡)(?:了|呢|啊|呀|哦)?\s*")
+
+
+# A bare 晚上1点 / 夜里2点 with no day word: for a reminder, the coming night.
+_BARE_NIGHT_CLOCK = re.compile(r"(?<![昨今明后天])(?:晚上|夜里)\s*([0-5])(?=[点时])")
+
+
+def coming_night(message: str, now: datetime) -> str:
+    """晚上1点 said in the day means tomorrow 01:00; said before dawn, tonight's.
+
+    Only reminders look forward; the shared parser reads it on its own day, so
+    "我夜里2点醒了一次" stays in the past (review of B01.10).
+    """
+    from app.services.time_domain.clock import _TZ
+
+    day = "" if now.astimezone(_TZ).hour < 6 else "明天"
+    return _BARE_NIGHT_CLOCK.sub(rf"{day}凌晨\1", message)
+
+
+def reminder_clause(message: str, now: datetime) -> str:
+    """The part of the message that says when to remind (B01.10).
+
+    "下午两点提醒我看下周计划" also created a next-week 00:00 reminder, and
+    "我8点上班，7点半叫我" had two clocks and was never set. Day words after the
+    request are its content; a clock in an earlier clause is narration. Anything
+    less clear keeps the whole message and is asked back as before.
+    """
+    from app.services.time_domain.parser import parse_time_expressions
+
+    verbs = list(_REQUEST_VERB.finditer(message))
+    if len(verbs) != 1:
+        return message
+    head, tail = message[:verbs[0].start()], message[verbs[0].end():]
+    clauses = _CLAUSE_BREAK.split(head)
+    last, earlier = clauses[-1], "".join(clauses[:-1])
+    if not parse_time_expressions(last, now=now):
+        return message
+    # 看下周计划 is what to remind of; a time in a later clause ("，明天也是")
+    # may be a second request and keeps the whole message.
+    later = _CLAUSE_BREAK.split(tail, maxsplit=1)[1:]
+    if _CLOCK_WORD.search(tail) or (later and parse_time_expressions(later[0], now=now)):
+        return message
+    if earlier and parse_time_expressions(earlier, now=now):
+        # Only a competing clock is dropped, with at most its day. Any other time
+        # in it ("下周", "晚上", "明天下午，3点") belongs to the request.
+        days = set(_DAY_WORD.findall(earlier))
+        rest = _CLOCK_WORD.sub("", _DAY_WORD.sub("", earlier))
+        if (not _CLOCK_WORD.search(earlier) or len(days) > 1 or parse_time_expressions(rest, now=now)
+                or not _SCHEDULE_NARRATION.fullmatch(rest)):
+            return message
+        if days and not _DAY_WORD.search(last):
+            last = days.pop() + last
+    return last + message[verbs[0].start():verbs[0].end()]
 
 
 @dataclass(frozen=True)
@@ -213,6 +276,8 @@ def resolve_reminder_targets(
     anchor, end, execution = map(parse_time, (statement_at, statement_end_at, now))
     if execution is None:
         return ReminderTargets(True, (), "invalid_execution_clock")
+    # Syntax only: which words are the time does not depend on the clock.
+    message = coming_night(reminder_clause(message, anchor or execution), anchor or execution)
 
     def candidate(at):
         bound, precise = precise_reminder_time(message, now=at, recurrence=recurrence)

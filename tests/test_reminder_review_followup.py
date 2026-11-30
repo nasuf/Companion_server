@@ -277,3 +277,84 @@ def test_spoken_minutes_before_an_activity_are_kept(text, hour, minute):
     [target] = reminders.resolve_reminder_targets(
         text, statement_at=source, statement_end_at=source, now=source).targets
     assert (target.hour, target.minute) == (hour, minute)
+
+
+@pytest.mark.parametrize("text,expected", [
+    # B01.10: a day word in the content is not a second reminder.
+    ("下午两点提醒我看下周计划", [(11, 30, 14, 0)]),
+    ("晚上8点提醒我把明天的东西收拾好", [(11, 30, 20, 0)]),
+    # A schedule clock before the request is narration.
+    ("我8点上班，7点半叫我", [(11, 30, 7, 30)]),
+    ("明天我8点上班，7点半叫我", [(12, 1, 7, 30)]),
+    ("我8点就起了，9点提醒我", [(11, 30, 9, 0)]),
+    ("明天下午，3点提醒我", [(12, 1, 15, 0)]),
+    # Several requests, or a time after the request, keep the whole message.
+    ("8点吃药，9点开会提醒我", [(11, 30, 8, 0), (11, 30, 9, 0)]),
+    ("8点提醒我吃药然后9点提醒我睡觉", [(11, 30, 8, 0), (11, 30, 9, 0)]),
+    ("下午3点提醒我，明天也是", [(11, 30, 15, 0), (12, 1, 0, 0)]),
+    ("提醒我明天下午两点开会", [(12, 1, 14, 0)]),
+])
+def test_only_the_request_clause_sets_the_time(text, expected):
+    source = datetime(2026, 11, 30, 6, tzinfo=BJ)
+    targets = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source,
+        allow_multiple=True).targets
+    assert [(t.month, t.day, t.hour, t.minute) for t in targets] == expected, text
+
+
+@pytest.mark.parametrize("text", [
+    "下周一我8点上班，7点半叫我",  # another day: the earlier clause is not only a clock
+    "今天8点上班，明天9点上班，7点叫我",
+    "晚上我8点下班，9点提醒我",
+])
+def test_an_unclear_earlier_clause_keeps_the_whole_message(text):
+    source = datetime(2026, 11, 30, 6, tzinfo=BJ)
+    assert reminders.reminder_clause(text, source) == text
+
+
+@pytest.mark.parametrize("text,now_hour,day,hour", [
+    ("傍晚5点提醒我收衣服", 10, 30, 17),
+    ("夜里11点提醒我关灯", 10, 30, 23),
+    ("早晨8点提醒我", 6, 30, 8),
+    ("中午1点提醒我", 10, 30, 13),
+    # After midnight, said in the day: the coming night. Said before dawn: tonight's.
+    ("晚上1点提醒我", 10, 1, 1),
+    ("夜里2点提醒我", 10, 1, 2),
+    ("晚上3点提醒我", 1, 30, 3),
+])
+def test_period_words_set_the_hour(text, now_hour, day, hour):
+    source = datetime(2026, 11, 30, now_hour, tzinfo=BJ)
+    [target] = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source).targets
+    assert (target.day, target.hour) == (day, hour), text
+
+
+@pytest.mark.parametrize("hour", [1, 5, 10, 23])
+def test_a_named_night_counts_from_its_day(hour):
+    # Review of B01.10: before dawn 昨晚1点 was read a day early.
+    from app.services.time_domain.query import resolve_temporal_query
+
+    source = datetime(2026, 11, 30, hour, tzinfo=BJ)
+    for text, expected in (("我昨晚1点才睡着", (11, 30, 1)), ("昨天晚上2点我在干嘛", (11, 30, 2)),
+                           ("今晚1点", (12, 1, 1)), ("明晚1点", (12, 2, 1)), ("昨晚12点", (11, 30, 0))):
+        [e] = resolve_temporal_query(text, anchor=source, anchor_source="persisted_message").expressions
+        assert (e.start.month, e.start.day, e.start.hour) == expected, text
+
+
+@pytest.mark.parametrize("text", ["我夜里2点醒了一次", "我晚上2点睡的"])
+def test_a_past_night_clock_is_not_moved_to_tomorrow(text):
+    # Review of B01.10: only reminders look forward; recording keeps the past night.
+    from app.services.time_domain.parser import parse_time_expressions
+
+    source = datetime(2026, 11, 30, 10, tzinfo=BJ)
+    [e] = parse_time_expressions(text, now=source)
+    assert (e.start.day, e.start.hour, e.is_future) == (30, 2, False)
+
+
+def test_night_twelve_and_dusk_follow_the_evening():
+    source = datetime(2026, 11, 30, 10, tzinfo=BJ)
+    [target] = reminders.resolve_reminder_targets(
+        "夜里12点半提醒我", statement_at=source, statement_end_at=source, now=source).targets
+    assert (target.day, target.hour, target.minute) == (1, 0, 30)
+    evening = datetime(2026, 11, 30, 18, tzinfo=BJ)
+    assert reminders.passed_clock("傍晚5点提醒我收衣服", statement_at=evening)

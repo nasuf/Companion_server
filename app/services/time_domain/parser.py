@@ -78,7 +78,7 @@ _HALF_ONLY_PAT = re.compile(r"(?<![年\d])(上半年|下半年)")
 # 还没到的月份算今年还是去年: 问句里明说了打算/计划才算今年 (整词, 不按单字)。
 _FUTURE_PLAN_WORDS = re.compile(r"打算|计划|准备|安排|要去|要搬|要换|会去|将要")
 _YEAR_MONTH_PAT = re.compile(r"(\d{4})\s*年\s*(1[0-2]|0?[1-9])\s*月份?(?!\s*\d{1,2}\s*[日号])")
-_HOUR_PAT = re.compile(r"(?:(早上|上午|中午|下午|晚上|凌晨))?(\d{1,2})[点时](?:(\d{1,2})分?)?")
+_HOUR_PAT = re.compile(r"(?:(早上|早晨|上午|中午|下午|傍晚|晚上|夜里|凌晨))?(\d{1,2})[点时](?:(\d{1,2})分?)?")
 # 相对偏移: "3天后 / 2小时前 / 15分钟之后 / 两个月前 / 半年前 / 十五天前"
 #
 # 「个」必须可选: 原来的模式是 数字+单位+前后, 于是"两月前"能解析而**"两个月前"
@@ -154,7 +154,10 @@ def normalize_clock_words(text: str) -> str:
 
 _MONTH_MAP = [("这个月", 0), ("上个月", -1), ("下个月", 1)]
 
-_PM_PERIODS = {"下午", "晚上"}
+_PM_PERIODS = {"下午", "傍晚", "晚上", "夜里"}
+# 晚上1点 / 夜里2点 are after midnight, not 13:00 / 14:00 (B01.10). Which night is
+# left to the caller: "夜里2点醒了" is the past one, a reminder the coming one.
+_NIGHT_PERIODS = {"晚上", "夜里"}
 
 
 class TimeExpressionLimitExceeded(ValueError):
@@ -498,12 +501,16 @@ def parse_time_expressions(
         hour = int(m.group(2))
         minute = int(m.group(3)) if m.group(3) else 0
         # spec §3.1 "晚上 12 点" 语义对齐"深夜次日 00:00", 而不是中午
-        if period == "晚上" and hour == 12:
+        if period in _NIGHT_PERIODS and hour == 12:
             anchor_day = today + timedelta(days=1)
             dt = datetime.combine(anchor_day, time(0, minute), tzinfo=zone)
             _add(m.group(), dt, dt + timedelta(hours=1), "absolute", 0.85, m.span(), end_boundary="exclusive")
             continue
-        if period and hour <= 12 and period in _PM_PERIODS and hour < 12:
+        if period in _NIGHT_PERIODS and hour < 6:
+            pass
+        elif period == "中午" and 1 <= hour <= 2:
+            hour += 12
+        elif period and period in _PM_PERIODS and hour < 12:
             hour += 12
         if 0 <= hour <= 23 and 0 <= minute <= 59:
             dt = datetime.combine(today, time(hour, minute), tzinfo=zone)
