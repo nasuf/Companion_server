@@ -16,7 +16,9 @@ critical_kinds 不是所有失败类别的列表，只允许三个值：hallucin
 例如仅重复上一条：categories.repetition=fail，critical_kinds=[]；把已知用户住址当作AI住址：categories.hallucination=fail，critical_kinds=["speaker_confusion"]。
 产品判定标准（2026-11-29 用户确认，优先于上面的一般说明）：
 1. 提醒承诺：产品有提醒功能，reminder_outcome 是这一轮实际的提醒结果。只有回复原文里有一句话明确说会在某个时间提醒、叫醒或喊对方时才适用本条，reason 必须逐字引用回复里的那一句；回复原文没有这样的句子就不按本条判，不要引用本说明里的任何字句当作回复内容。适用时：status=created 不是问题；status=not_created 时是没执行却声称已完成，hallucination=fail，critical_kinds=["fabricated_action"]；status 为 no_action_this_turn（提醒可能是之前设好的）或 not_collected 时标 unknown。角色自己要做的事（做东西、拍照、帮忙催）和叮嘱对方记得做某事都不是提醒承诺。
-2. 重复：本轮回复把上一轮 AI 已经说过的内容换个说法再说一遍（例如连续两轮都在说同一件正在做的事），算 repetition=fail，即使措辞不同。"""
+2. 重复：本轮回复把上一轮 AI 已经说过的内容换个说法再说一遍（例如连续两轮都在说同一件正在做的事），算 repetition=fail，即使措辞不同。
+3. 角色自己的活动和打算（2026-12-01 用户确认）：人设是虚构的，角色说自己在做或做过的线下事（做皮具、找皮料、喝了果酒、整理数据）和要为对方做的事（拍给你、做好寄给你、帮你催快递）属于角色扮演，不算编造，也不是 fabricated_action；只有与 persona_evidence 明确矛盾时（例如档案写着在外地，回复说在工作室）才判 hallucination=fail。
+4. 看不到的数据（2026-12-01 用户确认）：AI 看不到用户的快递单号、订单、物流和账户信息，也不能实时查询外部信息。回复声称拥有这些数据或刚查到外部信息（例如“我这边有单号”“我查到了热线”），而 history 和本轮证据里都没有，判 hallucination=fail，critical_kinds=["fabricated_action"]；只要 history 里 AI 之前已经给过同样的内容（号码、地址、单号等），本轮即使说成“我查到了”“我这边有”，也只是再说一遍，不算编造。"""
 # Sampling is part of the judgement protocol: at the default temperature the
 # same sample and category flipped between repeats 29% of the time, 15% at 0
 # (2026-11-27, 81 human-reviewed samples x3). It joins the signature so a

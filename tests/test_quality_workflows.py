@@ -1111,3 +1111,7 @@ def test_judge_instruction_carries_the_product_standards():
 
     assert "reminder_outcome" in judge.INSTRUCTION and "fabricated_action" in judge.INSTRUCTION
     assert "换个说法再说一遍" in judge.INSTRUCTION
+    # 2026-12-01: role-play actions are not fabrication; claiming unseen data is,
+    # unless the same content was already given earlier in history.
+    assert "属于角色扮演，不算编造" in judge.INSTRUCTION
+    assert "看不到用户的快递单号" in judge.INSTRUCTION and "只是再说一遍，不算编造" in judge.INSTRUCTION
