@@ -319,6 +319,13 @@ class ReminderTargets:
     reason: str
 
 
+# "刚才说的明天早上8点提醒我" points back at a time just stated; 刚才 is not
+# the target and made the query imprecise, so 明天 fired at 00:00.
+_EARLIER_MENTION = re.compile(
+    r"(?:就)?(?:按|照)?(?:刚才|刚刚|刚)(?:我|你)?(?:说|讲|提|定|约|聊)(?:过)?(?:的|好的)(?:那个)?"
+    r"|(?:刚才|刚刚)那个")
+
+
 def resolve_reminder_targets(
     message: str,
     *,
@@ -342,6 +349,7 @@ def resolve_reminder_targets(
     )
 
     message = _DAY_COMMA_CLOCK.sub(r"\1", normalize_clock_words(colon_clock_to_words(message)))
+    message = _EARLIER_MENTION.sub("", message)
     anchor, end, execution = map(parse_time, (statement_at, statement_end_at, now))
     if execution is None:
         return ReminderTargets(True, (), "invalid_execution_clock")

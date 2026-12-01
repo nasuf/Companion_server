@@ -407,3 +407,18 @@ def test_request_clause_review_cases(hour, text, expected):
         text, statement_at=source, statement_end_at=source, now=source,
         allow_multiple=True).targets
     assert [(t.month, t.day, t.hour, t.minute) for t in targets] == expected, text
+
+
+@pytest.mark.parametrize(("hour", "text", "expected"), [
+    (22, "刚才说的明天早上8点提醒我", [(12, 1, 8, 0)]),
+    (6, "刚才说的明天早上8点提醒我", [(12, 1, 8, 0)]),
+    (6, "就按刚才说的早上8点提醒我", [(11, 30, 8, 0)]),
+    (6, "刚才那个早上8点叫我", [(11, 30, 8, 0)]),
+    (22, "刚才说的早上8点提醒我", []),  # passed today: left to the main reply
+])
+def test_earlier_mention_is_not_the_time(hour, text, expected):
+    source = datetime(2026, 11, 30, hour, tzinfo=BJ)
+    targets = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source,
+        allow_multiple=True).targets
+    assert [(t.month, t.day, t.hour, t.minute) for t in targets] == expected, text
