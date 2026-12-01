@@ -358,3 +358,52 @@ def test_night_twelve_and_dusk_follow_the_evening():
     assert (target.day, target.hour, target.minute) == (1, 0, 30)
     evening = datetime(2026, 11, 30, 18, tzinfo=BJ)
     assert reminders.passed_clock("傍晚5点提醒我收衣服", statement_at=evening)
+
+
+@pytest.mark.parametrize("text,expected", [
+    # B01.11: the request verb repeated inside the content.
+    ("下午两点提醒我叫我看下周计划", [(11, 30, 14, 0)]),
+    # A schedule clock after the request is narration too.
+    ("7点半叫我，8点上班", [(11, 30, 7, 30)]),
+    ("7点半叫我，我8点上班", [(11, 30, 7, 30)]),
+    # A day word in a later clause is the content unless it asks again.
+    ("下午两点提醒我，明天交报告", [(11, 30, 14, 0)]),
+    ("下午两点提醒我：明天交报告", [(11, 30, 14, 0)]),
+    ("下午两点提醒我，下周要交报告", [(11, 30, 14, 0)]),
+    ("下午3点提醒我，明天再提醒一次", [(11, 30, 15, 0), (12, 1, 0, 0)]),
+    ("8点提醒我吃药，9点提醒我睡觉", [(11, 30, 8, 0), (11, 30, 9, 0)]),
+    # Just before a late bedtime is the evening.
+    ("我12点睡，11点半提醒我", [(11, 30, 23, 30)]),
+    ("我11点睡，10点半提醒我", [(11, 30, 22, 30)]),
+    ("我12点下班，11点半提醒我", [(11, 30, 11, 30)]),
+    ("我1点睡，12点半提醒我", [(11, 30, 12, 30)]),
+    ("我12点睡，早上11点半提醒我", [(11, 30, 11, 30)]),
+])
+def test_request_clause_follow_up(text, expected):
+    source = datetime(2026, 11, 30, 6, tzinfo=BJ)
+    targets = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source,
+        allow_multiple=True).targets
+    assert [(t.month, t.day, t.hour, t.minute) for t in targets] == expected, text
+
+
+@pytest.mark.parametrize(("hour", "text", "expected"), [
+    (6, "我9点睡，7点叫醒我", [(11, 30, 7, 0)]),
+    (6, "我11点睡，8点叫我起床", [(11, 30, 8, 0)]),
+    (6, "我12点睡，12点提醒我", [(11, 30, 12, 0)]),
+    (7, "我10点睡，9点提醒我", [(11, 30, 21, 0)]),
+    (6, "我12点睡，11点半提醒我，上午", [(11, 30, 11, 30)]),
+    (7, "我10点睡，9点提醒我。早上", [(11, 30, 9, 0)]),
+    (6, "下午两点提醒我，12月5号提醒我交报告", [(11, 30, 14, 0), (12, 5, 0, 0)]),
+    (6, "下午两点提醒我，明天下午", [(11, 30, 14, 0), (12, 1, 0, 0)]),
+    (6, "下午两点提醒我，以及明天", [(11, 30, 14, 0), (12, 1, 0, 0)]),
+    (6, "下午两点提醒我，明天还要交报告", [(11, 30, 14, 0)]),
+    (6, "下午两点提醒我，明天也得早起", [(11, 30, 14, 0)]),
+    (6, "下午两点提醒我，明天不用提醒", [(11, 30, 14, 0)]),
+])
+def test_request_clause_review_cases(hour, text, expected):
+    source = datetime(2026, 11, 30, hour, tzinfo=BJ)
+    targets = reminders.resolve_reminder_targets(
+        text, statement_at=source, statement_end_at=source, now=source,
+        allow_multiple=True).targets
+    assert [(t.month, t.day, t.hour, t.minute) for t in targets] == expected, text

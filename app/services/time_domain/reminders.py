@@ -200,40 +200,109 @@ def coming_night(message: str, now: datetime) -> str:
     return _BARE_NIGHT_CLOCK.sub(rf"{day}凌晨\1", message)
 
 
+# "，明天也是": a later clause that repeats the request for another time.
+# "明天还要交报告" / "明天也得早起" are content, not a repeat (review of B01.11).
+_ANOTHER_REQUEST = re.compile(r"也是|也一样|也这样|再(?:提醒|叫|喊|来|说)|同样|照旧|每")
+_NEGATED_LATER = re.compile(r"不用|不要|别|无需|不必|不需要")
+# What is left of a later clause once its time words go: nothing means the
+# clause is only another time ("，明天下午", "，以及后天"), i.e. another request.
+_TIME_FILLER = re.compile(
+    r"大后天|后天|明天|今天|下周.|这周.|周.|星期.|礼拜.|\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{1,2}\s*[日号]"
+    r"|凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|明早|这个点|那个点|同一时间|同样时间"
+    r"|以及|还有|和|跟|也|再|的|[\s~～。.!！]")
+_PERIOD_WORD = re.compile(r"凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里|今晚|明晚|明早")
+_BARE_CLOCK = re.compile(r"(\d{1,2})[点时]")
+
+
+def _is_schedule(clause: str, now: datetime) -> bool:
+    """A clause that only states one's schedule with a clock: "8点上班", "我12点睡"."""
+    from app.services.time_domain.parser import parse_time_expressions
+
+    rest = _CLOCK_WORD.sub("", _DAY_WORD.sub("", clause))
+    return (bool(_CLOCK_WORD.search(clause)) and len(set(_DAY_WORD.findall(clause))) <= 1
+            and not parse_time_expressions(rest, now=now)
+            and bool(_SCHEDULE_NARRATION.fullmatch(rest)))
+
+
 def reminder_clause(message: str, now: datetime) -> str:
-    """The part of the message that says when to remind (B01.10).
+    """The part of the message that says when to remind (B01.10, B01.11).
 
     "下午两点提醒我看下周计划" also created a next-week 00:00 reminder, and
     "我8点上班，7点半叫我" had two clocks and was never set. Day words after the
-    request are its content; a clock in an earlier clause is narration. Anything
-    less clear keeps the whole message and is asked back as before.
+    request are its content; a schedule clock before or after it is narration.
+    Anything less clear keeps the whole message and is asked back as before.
     """
     from app.services.time_domain.parser import parse_time_expressions
 
     verbs = list(_REQUEST_VERB.finditer(message))
-    if len(verbs) != 1:
+    if not verbs:
         return message
-    head, tail = message[:verbs[0].start()], message[verbs[0].end():]
+    # The first verb is the request; "提醒我叫我看…" repeats it inside the content.
+    # A second request carries its own clock and keeps the whole message below.
+    verb = verbs[0]
+    head, tail = message[:verb.start()], message[verb.end():]
     clauses = _CLAUSE_BREAK.split(head)
     last, earlier = clauses[-1], "".join(clauses[:-1])
     if not parse_time_expressions(last, now=now):
         return message
-    # 看下周计划 is what to remind of; a time in a later clause ("，明天也是")
-    # may be a second request and keeps the whole message.
-    later = _CLAUSE_BREAK.split(tail, maxsplit=1)[1:]
-    if _CLOCK_WORD.search(tail) or (later and parse_time_expressions(later[0], now=now)):
+    content, *later = _CLAUSE_BREAK.split(tail)
+    if _CLOCK_WORD.search(content):
         return message
-    if earlier and parse_time_expressions(earlier, now=now):
-        # Only a competing clock is dropped, with at most its day. Any other time
-        # in it ("下周", "晚上", "明天下午，3点") belongs to the request.
-        days = set(_DAY_WORD.findall(earlier))
-        rest = _CLOCK_WORD.sub("", _DAY_WORD.sub("", earlier))
-        if (not _CLOCK_WORD.search(earlier) or len(days) > 1 or parse_time_expressions(rest, now=now)
-                or not _SCHEDULE_NARRATION.fullmatch(rest)):
+    period = ""
+    for clause in later:
+        if _NEGATED_LATER.search(clause):
+            continue  # "，明天不用提醒" cancels nothing here
+        bare = re.sub(r"[\s~～。.!！]", "", clause)
+        if _PERIOD_WORD.fullmatch(bare):
+            period = bare  # "，上午" qualifies the clock just requested
+            continue
+        if _REQUEST_VERB.search(clause):
+            return message  # "，下周一提醒我交报告" is a second request
+        if not parse_time_expressions(clause, now=now) or _is_schedule(clause, now):
+            continue  # "，8点上班" is narration
+        # "，明天交报告" is what to remind of; "，明天也是" / "，明天下午" ask again.
+        if (_CLOCK_WORD.search(clause) or _ANOTHER_REQUEST.search(clause)
+                or not _TIME_FILLER.sub("", clause)):
             return message
+    if earlier and parse_time_expressions(earlier, now=now):
+        # Only a competing schedule clock is dropped, with at most its day. Any
+        # other time in it ("下周", "晚上", "明天下午，3点") belongs to the request.
+        if not _is_schedule(earlier, now):
+            return message
+        days = set(_DAY_WORD.findall(earlier))
         if days and not _DAY_WORD.search(last):
             last = days.pop() + last
-    return last + message[verbs[0].start():verbs[0].end()]
+        if not period:
+            last = _before_bedtime(earlier, last, message, verb[0])
+    if period and not _PERIOD_WORD.search(last):
+        clock = _CLOCK_WORD.search(last)
+        if clock:
+            last = last[:clock.start()] + period + last[clock.start():]
+    return last + message[verb.start():verb.end()]
+
+
+_BEDTIME_CLOCK = re.compile(r"(\d{1,2})[点时](?:(\d{1,2})分|(半))?")
+_WAKE = re.compile(r"叫醒|起床|起来|(?<!提)醒")
+
+
+def _before_bedtime(narration: str, clause: str, message: str, verb: str) -> str:
+    """"我12点睡，11点半提醒我" is 23:30: within the hour before a late bedtime.
+
+    Never a wake-up ("我9点睡，7点叫醒我" is the morning) and never when the
+    message names a period anywhere (review of B01.11).
+    """
+    sleep, at = _BEDTIME_CLOCK.search(narration), _BEDTIME_CLOCK.search(clause)
+    if (not re.search(r"睡", narration) or not sleep or not at or verb != "提醒"
+            or _WAKE.search(message) or _PERIOD_WORD.search(message)):
+        return clause
+
+    def minutes(m):
+        return int(m[1]) * 60 + (30 if m[3] else int(m[2] or 0))
+
+    bed, remind = minutes(sleep), minutes(at)
+    if 9 * 60 <= bed <= 12 * 60 and bed - 60 <= remind < bed:
+        return clause[:at.start()] + "晚上" + clause[at.start():]
+    return clause
 
 
 @dataclass(frozen=True)
