@@ -45,9 +45,15 @@ def _ctx(replies, *, user="吃了点面", history=HISTORY, user_id="u-1", **over
                            semantic_repetition_task=None, **over)
 
 
+def _per_text(embed):
+    async def embed_texts(texts):
+        return list(await asyncio.gather(*(embed(t) for t in texts)))
+    return embed_texts
+
+
 @pytest.fixture(autouse=True)
 def embeddings(monkeypatch):
-    monkeypatch.setattr(semantic, "_embed", fake_embed)
+    monkeypatch.setattr(semantic, "_embed_texts", _per_text(fake_embed))
 
 
 async def _run(ctx, policy=ON):
@@ -113,7 +119,7 @@ async def test_slow_embeddings_never_hold_the_reply(monkeypatch):
         await asyncio.sleep(0.2)
         return [1.0, 0.0, 0.0]
 
-    monkeypatch.setattr(semantic, "_embed", slow)
+    monkeypatch.setattr(semantic, "_embed_texts", _per_text(slow))
     monkeypatch.setattr(semantic, "_WAIT_S", 0.01)
     ctx = _ctx(["今天真是累坏你了呀", "面也挺好的"])
     record = await _run(ctx)
@@ -128,7 +134,7 @@ async def test_embedding_errors_let_the_reply_through(monkeypatch):
     async def boom(text):
         raise RuntimeError("ollama down")
 
-    monkeypatch.setattr(semantic, "_embed", boom)
+    monkeypatch.setattr(semantic, "_embed_texts", _per_text(boom))
     ctx = _ctx(["今天真是累坏你了呀", "面也挺好的"])
     record = await _run(ctx)
     assert record == {"status": "error", "error": "RuntimeError"} and len(ctx.replies) == 2
@@ -169,7 +175,8 @@ def test_previous_bubbles_window_naive_times_and_non_dialogue_rows():
     assert semantic.previous_bubbles(rows, {"u2"}, now=NOW) == ["这是没有时区的时间写的回复"]
 
 
-async def test_embed_uses_the_shared_local_embedding(monkeypatch):
+async def test_without_a_dashscope_key_it_falls_back_to_the_local_embedding(monkeypatch):
+    from app.config import settings
     from app.services.memory.storage import embedding
 
     calls = []
@@ -178,7 +185,105 @@ async def test_embed_uses_the_shared_local_embedding(monkeypatch):
         calls.append(text)
         return [0.5, 0.5]
 
+    monkeypatch.undo()  # 撤掉 autouse 的替身, 测真实的 _embed_texts
+    monkeypatch.setattr(settings, "dashscope_api_key", "")
     monkeypatch.setattr(embedding, "generate_embedding", fake_generate)
-    monkeypatch.undo()  # 撤掉 autouse 的 _embed 替身, 只保留下面这一处
-    monkeypatch.setattr(embedding, "generate_embedding", fake_generate)
-    assert await semantic._embed("句子") == [0.5, 0.5] and calls == ["句子"]
+    assert await semantic._embed_texts(["甲句子", "乙句子"]) == [[0.5, 0.5], [0.5, 0.5]]
+    assert calls == ["甲句子", "乙句子"]
+
+
+async def test_cloud_embeddings_batch_misses_and_cache_apart_from_memory_vectors(monkeypatch):
+    from app.config import settings
+    from app.services.runtime import cache
+
+    store = {(semantic._CACHE_NAMESPACE, "旧句子"): [9.0]}
+    requests, writes = [], []
+
+    async def fake_get(namespace, identifier):
+        return store.get((namespace, identifier))
+
+    async def fake_set(namespace, identifier, value, ttl=0):
+        writes.append((namespace, identifier, ttl))
+        store[(namespace, identifier)] = value
+
+    async def fake_request(texts):
+        requests.append(list(texts))
+        return [[float(len(t))] for t in texts]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "dashscope_api_key", "test-key")
+    monkeypatch.setattr(cache, "cache_get", fake_get)
+    monkeypatch.setattr(cache, "cache_set", fake_set)
+    monkeypatch.setattr(semantic, "_request", fake_request)
+    texts = ["旧句子", *(f"新句子{i:02d}" for i in range(11))]
+    vectors = await semantic._embed_texts(texts)
+    assert vectors[0] == [9.0] and vectors[1:] == [[5.0]] * 11
+    # 只算没缓存的, 每次请求不超过 10 句
+    assert [len(r) for r in requests] == [10, 1] and "旧句子" not in sum(requests, [])
+    # 单独的缓存名字空间: 和记忆检索的本地向量 ("emb") 分开
+    assert semantic._CACHE_NAMESPACE == "emb:text-embedding-v4"
+    assert {w[0] for w in writes} == {"emb:text-embedding-v4"} and len(writes) == 11
+    assert {w[2] for w in writes} == {semantic._CACHE_TTL_S}
+    requests.clear()
+    assert await semantic._embed_texts(texts) == vectors and requests == []
+
+
+async def test_cache_outage_still_embeds_and_request_errors_propagate(monkeypatch):
+    from app.config import settings
+    from app.services.runtime import cache
+
+    async def down(*args, **kwargs):
+        raise ConnectionError("redis down")
+
+    async def fake_request(texts):
+        return [[1.0] for _ in texts]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "dashscope_api_key", "test-key")
+    monkeypatch.setattr(cache, "cache_get", down)
+    monkeypatch.setattr(cache, "cache_set", down)
+    monkeypatch.setattr(semantic, "_request", fake_request)
+    assert await semantic._embed_texts(["一句话就好"]) == [[1.0]]
+
+    async def boom(texts):
+        raise TimeoutError
+
+    monkeypatch.setattr(semantic, "_request", boom)
+    with pytest.raises(TimeoutError):  # 由 apply 记成 error 放行
+        await semantic._embed_texts(["另一句话"])
+
+
+async def test_request_maps_by_index_records_usage_and_rejects_short_answers(monkeypatch):
+    from app.services.llm import usage_tracker
+
+    calls, usage = [], []
+
+    def item(index, value):
+        return SimpleNamespace(index=index, embedding=[value])
+
+    answers = [[item(1, 2.0), item(0, 1.0)], [item(0, 1.0)]]
+
+    class Embeddings:
+        async def create(self, **kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(data=answers.pop(0), usage=SimpleNamespace(total_tokens=7))
+
+    monkeypatch.setattr(semantic, "_client", lambda: SimpleNamespace(embeddings=Embeddings()))
+    monkeypatch.setattr(usage_tracker, "record", lambda *args: usage.append(args))
+    assert await semantic._request(["甲", "乙"]) == [[1.0], [2.0]]
+    assert calls[0] == {"model": "text-embedding-v4", "input": ["甲", "乙"], "dimensions": 1024}
+    assert usage == [("dashscope/text-embedding-v4", 7, 0)]
+    with pytest.raises(ValueError):
+        await semantic._request(["甲", "乙"])
+
+
+def test_client_never_retries_and_has_a_short_timeout(monkeypatch):
+    from app.config import settings
+
+    semantic._client.cache_clear()
+    monkeypatch.setattr(settings, "dashscope_api_key", "test-key")
+    try:
+        client = semantic._client()
+        assert client.max_retries == 0 and client.timeout == semantic._REQUEST_TIMEOUT_S
+    finally:
+        semantic._client.cache_clear()

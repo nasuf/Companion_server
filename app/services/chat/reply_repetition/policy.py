@@ -28,7 +28,7 @@ PARAMS = (
      'minimum': 0.6, 'maximum': 1.0, 'unit': '相邻两字重合比例',
      'description': '对方说了新内容时，只删几乎原样照抄的气泡。'},
     {'key': 'semantic_enabled', 'label': '语义复读检查', 'kind': 'bool', 'default': False,
-     'description': '用本地向量比对这一轮和前三轮 AI 的气泡，意思几乎相同（换了说法）的那条发出前删掉。'
+     'description': '用 DashScope 向量（text-embedding-v4，没配 key 时退回本地向量）比对这一轮和前三轮 AI 的气泡，意思几乎相同（换了说法）的那条发出前删掉。'
                     '保护规则同上：不删光、对方在问或让你再说一遍时不删。'},
     {'key': 'semantic_similarity', 'label': '语义复读判定界值', 'kind': 'ratio', 'default': 0.9,
      'minimum': 0.8, 'maximum': 0.99, 'unit': '向量余弦相似度',
