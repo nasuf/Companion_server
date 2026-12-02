@@ -91,9 +91,6 @@ from app.services.chat.intent_dispatcher import (
     IntentResult,
     LABEL_TO_INTENT,
 )
-from app.services.chat.multi_intent import (
-    short_circuit_reply as _short_circuit_reply_impl,
-)
 from app.services.chat.intent_handlers import (
     ShortCircuitCtx,
     handle_apology_promise,
@@ -190,46 +187,6 @@ from app.services.chat.topic_continuation import (
 from app.services.proactive.state import ARM_REASON_CRISIS, ARM_REASON_REPLY, ARM_REASON_SYSTEM
 from app.services.runtime.tasks import fire_background as _fire_background
 logger = logging.getLogger(__name__)
-
-
-async def _short_circuit_reply(
-    reply: str,
-    conversation_id: str,
-    agent_id: str | None,
-    user_id: str,
-    *,
-    sub_intent_mode: bool = False,
-    reply_index_offset: int = 0,
-    include_done: bool = True,
-    extra_metadata: dict | None = None,
-    trace_id: str | None = None,
-    proactive_reason: str | None = "short_circuit",
-    turn_user_message_ids: list[str] | None = None,
-    workspace_id: str | None = None,
-) -> list[dict]:
-    """Orchestrator-side adapter that injects `_save_replies`."""
-    return await _short_circuit_reply_impl(
-        reply, conversation_id, agent_id, user_id, _save_replies,
-        sub_intent_mode=sub_intent_mode,
-        reply_index_offset=reply_index_offset,
-        include_done=include_done,
-        extra_metadata=extra_metadata,
-        trace_id=trace_id,
-        proactive_reason=proactive_reason,
-        turn_user_message_ids=turn_user_message_ids,
-        workspace_id=workspace_id,
-    )
-
-
-async def _boundary_short_circuit_reply(*args, **kwargs) -> list[dict]:
-    """边界系统的回复 (攻击 / 低耐心 / 拉黑 / 道歉) 之后不 arm 主动交流:
-    AI 正在生气时不追人, 与改造前行为一致。"""
-    return await _short_circuit_reply(*args, proactive_reason=None, **kwargs)
-
-
-async def _system_short_circuit_reply(*args, **kwargs) -> list[dict]:
-    """pending 流程 (矛盾追问的回答 / 删除确认 / 撤回) 的回复: 照常 arm, 但不做 B 追问."""
-    return await _short_circuit_reply(*args, proactive_reason=ARM_REASON_SYSTEM, **kwargs)
 
 
 def _turn_started_at(messages: list[dict], turn_ids: set[str]) -> datetime | None:
@@ -425,11 +382,9 @@ async def stream_chat_response(
     save_user_message: bool = True,
     user_message_id: str | None = None,
     delivered_from_queue: bool = False,
-    sub_intent_mode: bool = False,
     forced_intent: IntentType | None = None,
     reply_index_offset: int = 0,
     parent_patience: int | None = None,
-    parent_trace_id: str | None = None,
     achievement_turn_final: bool = True,
     memory_usage_event_id: str | None = None,
 ) -> AsyncGenerator[dict, None]:
@@ -439,9 +394,9 @@ async def stream_chat_response(
     stream = stream_graph_response(
         conversation_id, user_message, agent, user_id, reply_context,
         save_user_message=save_user_message, user_message_id=user_message_id,
-        delivered_from_queue=delivered_from_queue, sub_intent_mode=sub_intent_mode,
+        delivered_from_queue=delivered_from_queue,
         forced_intent=forced_intent, reply_index_offset=reply_index_offset,
-        parent_patience=parent_patience, parent_trace_id=parent_trace_id,
+        parent_patience=parent_patience,
         achievement_turn_final=achievement_turn_final,
         memory_usage_event_id=memory_usage_event_id,
     )

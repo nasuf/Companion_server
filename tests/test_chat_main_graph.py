@@ -221,7 +221,8 @@ async def test_environment_change_during_turn_cannot_replay(chat_io, monkeypatch
 
 @pytest.mark.asyncio
 async def test_recursive_child_rejected_before_storage(chat_io):
-    with pytest.raises(ValueError, match="recursive child"):
+    # The entry no longer takes sub_intent_mode: a child turn cannot even be requested.
+    with pytest.raises(TypeError, match="sub_intent_mode"):
         await run(chat_io, sub_intent_mode=True)
     chat_io.db.conversation.find_unique.assert_not_awaited()
     chat_io.db.message.create.assert_not_awaited()

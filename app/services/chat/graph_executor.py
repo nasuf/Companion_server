@@ -14,11 +14,9 @@ async def stream_graph_response(
     save_user_message=True,
     user_message_id=None,
     delivered_from_queue=False,
-    sub_intent_mode=False,
     forced_intent=None,
     reply_index_offset=0,
     parent_patience=None,
-    parent_trace_id=None,
     achievement_turn_final=True,
     memory_usage_event_id=None,
 ):
@@ -41,9 +39,6 @@ async def stream_graph_response(
     from app.services.runtime_config import bind_agent_context, reset_current_agent
     from app.services.chat import context_policy
 
-    # Children are explicit graph fragment transitions, never recursive turns.
-    if sub_intent_mode:
-        raise ValueError("Graph executor cannot start a recursive child turn")
     from app.services.interaction.reply_telemetry import TurnTiming
 
     timing = TurnTiming()

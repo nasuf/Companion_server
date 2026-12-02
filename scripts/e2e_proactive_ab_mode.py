@@ -471,7 +471,10 @@ async def scenario_short_circuit_and_boundary_arming():
 
     w2 = await World("s4b").create()
     await w2.user_says("你真烦")
-    await orchestrator._boundary_short_circuit_reply("……我不太想说话了", w2.conv_id, w2.agent_id, w2.user_id)
+    await multi_intent.short_circuit_reply(
+        "……我不太想说话了", w2.conv_id, w2.agent_id, w2.user_id,
+        orchestrator._save_replies, proactive_reason=None,
+    )
     await drain()
     st2 = await w2.state()
     check(st2 is None or st2.status == "idle", "边界系统回复后不 arm (AI 生气时不追人)")

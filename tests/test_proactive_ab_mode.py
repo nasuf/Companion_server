@@ -374,16 +374,27 @@ async def test_short_circuit_reply_finishes_turn_with_reason(monkeypatch):
 
 
 async def test_boundary_replies_opt_out_of_proactive(monkeypatch):
-    from app.services.chat import orchestrator
+    from app.services.chat import multi_intent, orchestrator
+    from app.services.chat.graph_runtime import ChatFrame
 
     impl = AsyncMock(return_value=[])
-    monkeypatch.setattr(orchestrator, "_short_circuit_reply_impl", impl)
-    await orchestrator._boundary_short_circuit_reply("走开", "c-1", "a-1", "u-1")
+    monkeypatch.setattr(multi_intent, "short_circuit_reply", impl)
+    frame = ChatFrame(
+        services=orchestrator, owner=None, conversation_id="c-1", user_message="",
+        agent=None, user_id="u-1", reply_context=None, user_message_id=None,
+        delivered_from_queue=False, sub_intent_mode=False, forced_intent=None,
+        reply_index_offset=0, parent_patience=None, achievement_turn_final=False,
+        agent_id="a-1", workspace_id=None, tracer=None,
+    )
+    await frame.boundary_reply("走开", "c-1", "a-1", "u-1")
     assert impl.await_args.kwargs["proactive_reason"] is None
-    await orchestrator._system_short_circuit_reply("好的已经帮你删掉啦", "c-1", "a-1", "u-1")
+    assert frame.completion_reason is None and frame.completion_reason_set
+    await frame.system_reply("好的已经帮你删掉啦", "c-1", "a-1", "u-1")
     assert impl.await_args.kwargs["proactive_reason"] == ARM_REASON_SYSTEM
-    await orchestrator._short_circuit_reply("😄", "c-1", "a-1", "u-1")
-    assert impl.await_args.kwargs["proactive_reason"] == "short_circuit"
+    assert frame.completion_reason == ARM_REASON_SYSTEM
+    await frame.short_reply("😄", "c-1", "a-1", "u-1")
+    assert frame.completion_reason == "short_circuit"
+    assert impl.await_args.kwargs["defer_turn_finalization"] is True
 
 
 @pytest.mark.asyncio
