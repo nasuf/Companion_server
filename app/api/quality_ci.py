@@ -142,14 +142,18 @@ async def action(job_id: str, body: Action, identity=Depends(oidc.NIGHTLY)):
             return {"ok": True}
         if body.operation == "result":
             allowed = {"case_id", "repetition", "critical", "suite", "pass", "turns"}
-            # An unreplayable case carries a reason code instead of a verdict.
+            # An unreplayable case carries a reason code instead of a verdict; a finished
+            # case the judge gave no verdict for names why, from a fixed set.
             unknown = data.get("unknown")
+            unjudged = data.get("unjudged")
             if (
-                set(data) - {"unknown"} != allowed
+                set(data) - {"unknown", "unjudged"} != allowed
                 or type(data["pass"]) not in (bool, type(None))
                 or not 0 <= data["repetition"] < 5
                 or (unknown is not None and not (
                     isinstance(unknown, str) and re.fullmatch("[a-z0-9_]{1,64}", unknown)))
+                or (unjudged is not None and (data["pass"] is not None
+                                              or unjudged not in regression.UNJUDGED_REASONS))
             ):
                 raise ValueError("invalid_quality_result")
             await sink.result(data)

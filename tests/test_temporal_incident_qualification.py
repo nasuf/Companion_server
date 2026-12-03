@@ -137,3 +137,68 @@ async def test_deterministic_historical_fallback_is_judged_not_incomplete(tmp_pa
     validity = run["response_diagnostics"]["temporal_context"]["validity"]
     assert validity["status"] != "unavailable" and validity["recent_source_count"] == 1
     assert not [w for w in warnings if "unavailable" in w]
+
+
+@pytest.mark.parametrize("answers, expected, attempts", [
+    ([{"pass": False, "reason": "synthetic"}, {"pass": True}], False, 1),
+    (["not json", {"pass": True, "reason": "synthetic"}], True, 2),
+    ([RuntimeError("judge down"), "{}", {"pass": False, "reason": "synthetic"}], False, 3),
+    (["not json", "not json", "not json", {"pass": True}], None, 3),
+])
+async def test_unusable_judgement_is_retried_before_the_sample_counts_as_unjudged(
+        tmp_path, monkeypatch, answers, expected, attempts):
+    """Nightly 2026-12-02: one temporal case came back with pass=None and the whole run was
+    reported incomplete. A bad or failed judgement is retried; only repeated failure stays None."""
+    import json
+    import os
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import openai
+
+    from evals.quality import corpus
+    from evals.temporal.awareness import run_incident_eval as harness
+    from app.services.prompting.registry import PROMPT_DEFINITIONS
+
+    for key in ("DATABASE_URL", "REDIS_URL", "TRACING_BACKEND"):
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+    for key in ("ARK_API_KEY", "DASHSCOPE_API_KEY"):
+        monkeypatch.setenv(key, "synthetic")
+    for key in ("ARK_BASE_URL", "DASHSCOPE_BASE_URL"):
+        monkeypatch.setenv(key, "http://127.0.0.1:1")
+    monkeypatch.setattr(harness, "JUDGE_RETRY_DELAY_S", 0)
+    queue = list(answers)
+
+    class Completions:
+        async def create(self, **kwargs):
+            answer = queue.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            content = answer if isinstance(answer, str) else json.dumps(answer)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))], usage=None)
+
+    class Client:
+        def __init__(self, *_a, **_k):
+            self.chat = SimpleNamespace(completions=Completions())
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", Client)
+    raw = next(json.loads(line) for line in (Path(__file__).resolve().parents[1] / "evals/temporal/dialogue/cases.jsonl")
+               .read_text().splitlines() if '"development-identity-family_trip"' in line)
+    snapshot = tmp_path / "prompts.json"
+    snapshot.write_text(json.dumps([{"key": d.key, "content": d.default_text, "is_enabled": True}
+                                    for d in PROMPT_DEFINITIONS], ensure_ascii=False))
+
+    async def provider_call(messages, **_options):
+        return {"text": "去西藏的是你弟弟呀。", "usage": {}}
+
+    args = SimpleNamespace(source_root=tmp_path, prompt_snapshot=snapshot, output=tmp_path / "out.json",
+                           model="synthetic", judge_model="synthetic", samples=1, provider_call=provider_call)
+    await harness.run(args, cases=[corpus.normalise("temporal_dialogue", raw)])
+    judge = json.loads(args.output.read_text())["runs"][0]["judge"]
+    assert judge["pass"] is expected and judge["judge_attempts"] == attempts
+    if expected is None:  # 最后一次的失败原因留在报告里
+        assert judge["reason"] == "invalid_model_judgement" and judge["raw"] == "not json"
+    assert len(queue) == len(answers) - attempts  # 拿到可用结论就不再调用

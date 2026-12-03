@@ -806,6 +806,33 @@ async def test_regression_unreplayable_recorded_cases_are_unknown_not_errored(
     assert report["gate"]["unknown_samples"] == 2
 
 
+async def test_regression_names_why_a_finished_scenario_has_no_verdict(quality, monkeypatch):
+    """Nightly 2026-12-02 was incomplete over one pass=None sample and the stored row said
+    nothing about why. The row and report carry a fixed reason code, never the judge's text."""
+    database, *_ = quality
+    monkeypatch.setattr(regression, "db", database)
+
+    async def scripted(job, current, *args, **kwargs):
+        if current["id"] == "bad":
+            return {"judge": {"pass": None, "reason": "invalid_model_judgement", "raw": "模型原文"},
+                    "reply": "你好"}
+        if current["id"] == "odd":
+            return {"judge": {"pass": None, "reason": "自由文本理由"}, "reply": "你好"}
+        return {"judge": {"pass": True}, "reply": "你好"}
+
+    monkeypatch.setattr(regression.replay, "replay_turn", scripted)
+    cases = [_regression_case(c) for c in ("bad", "odd", "ok")]
+    report = (await _run_regression(database, cases))["report"]
+    assert report["unjudged_scenarios"] == [
+        dict(case_id="bad", repetition=0, reason="invalid_model_judgement")]
+    assert report["gate_status"] == "incomplete" and report["unknown_scenarios"] == []
+    rows = await database.query_raw("SELECT result FROM quality_results WHERE case_id IN ('bad','odd')")
+    stored = [json.loads(r["result"]) if isinstance(r["result"], str) else r["result"] for r in rows]
+    assert {r["case_id"]: r.get("unjudged") for r in stored} == {"bad": "invalid_model_judgement", "odd": None}
+    assert "模型原文" not in json.dumps(report, ensure_ascii=False) + json.dumps(stored, ensure_ascii=False)
+    assert "自由文本理由" not in json.dumps(report, ensure_ascii=False) + json.dumps(stored, ensure_ascii=False)
+
+
 async def test_regression_boundary_history_usage_and_transcript_scoring(
     quality, monkeypatch
 ):

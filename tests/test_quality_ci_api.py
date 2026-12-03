@@ -128,6 +128,12 @@ async def test_ci_complete_cycle_no_business_access_and_idempotent_begin(control
     for bad in ({**unknown, "unknown": "x" * 65},
                 {**unknown, "unknown": "Not A Code"}, {**unknown, "unknown": 1}):
         assert (await action("result", bad)).status_code == 400
+    # A finished case without a verdict names why (12-02 nightly incomplete, cause unknown).
+    unjudged = {**result, "pass": None, "unjudged": "invalid_model_judgement"}
+    assert (await action("result", unjudged)).status_code == 200
+    for bad in ({**unjudged, "unjudged": "模型原文"}, {**unjudged, "unjudged": "other_code"},
+                {**unjudged, "pass": True}, {**unjudged, "unjudged": 1}):
+        assert (await action("result", bad)).status_code == 400
     assert (await action("baseline", {"corpus_hash": "h"})).json() == {
         "id": None,
         "results": [],

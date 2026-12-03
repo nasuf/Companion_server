@@ -171,6 +171,8 @@ _SAFE_CODE = re.compile(r"[a-z0-9_]{1,64}")
 # A recorded input that the transport refuses before any call is a property of
 # the case, not of the run: it is reported as unknown instead of errored.
 UNREPLAYABLE_CODES = frozenset({"invalid_eval_messages", "price_unknown_above_32k_bound"})
+# Why a finished scenario still has no verdict. Fixed codes only: never the judge's raw text.
+UNJUDGED_REASONS = frozenset({"invalid_model_judgement", "judge_unavailable"})
 
 
 def error_code(exc: BaseException) -> str:
@@ -300,6 +302,7 @@ async def run(job, *, cases=None, key_overrides=None, sink=None, concurrency=1):
             ]
         passes = []
         unknown = None
+        unjudged = None
         for turn, step in enumerate(case["turns"]):
             await sink.renew()
             at = (
@@ -349,6 +352,8 @@ async def run(job, *, cases=None, key_overrides=None, sink=None, concurrency=1):
                 metric["search_calls"] += call.get("web_search_calls", 0)
             passes.append(result["judge"]["pass"])
             unknown = unknown or result["judge"].get("unknown")
+            if result["judge"]["pass"] is None and result["judge"].get("reason") in UNJUDGED_REASONS:
+                unjudged = unjudged or result["judge"]["reason"]
             history += [
                 ["user", step["message"]],
                 ["assistant", result["reply"]],
@@ -376,6 +381,8 @@ async def run(job, *, cases=None, key_overrides=None, sink=None, concurrency=1):
         )
         if unknown:
             row["unknown"] = unknown
+        if unjudged:
+            row["unjudged"] = unjudged
         if case.get("transcript_scorer") == "long_companion_sim":
             from evals.long_companion_sim import score_transcript
 
@@ -465,6 +472,11 @@ async def run(job, *, cases=None, key_overrides=None, sink=None, concurrency=1):
         unknown_scenarios=sorted(
             (dict(case_id=r["case_id"], repetition=r["repetition"], reason=r["unknown"])
              for r in results if r.get("unknown")),
+            key=lambda r: (r["case_id"], r["repetition"]),
+        ),
+        unjudged_scenarios=sorted(
+            (dict(case_id=r["case_id"], repetition=r["repetition"], reason=r["unjudged"])
+             for r in results if r.get("unjudged")),
             key=lambda r: (r["case_id"], r["repetition"]),
         ),
         search_scope="联网评测限定每次一轮、一个关键词、10条结果、公开网页；生产搜索设置不变。超过32k输入不通过。",

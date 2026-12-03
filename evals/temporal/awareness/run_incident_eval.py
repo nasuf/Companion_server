@@ -25,6 +25,9 @@ if __package__ in (None, ""):
 
 from evals.temporal.awareness.incident_cases import CASES
 
+JUDGE_ATTEMPTS = 3
+JUDGE_RETRY_DELAY_S = 2.0
+
 
 class _LocationFailures(logging.Handler):
     """A degraded production enhancement must fail qualification, not disappear."""
@@ -289,24 +292,35 @@ async def run(args, cases=None):
                     deterministic = captured_diagnostics.get("reply_path") == "temporal_recall"
                     if (not captured and not deterministic) or not answer or not any(e["event"] == "done" for e in events):
                         raise RuntimeError(f"Incomplete actual reply flow for {case['id']}")
-                    try:
-                        verdict = await judge.chat.completions.create(model=args.judge_model, temperature=0,
-                            max_tokens=1200, extra_body={"enable_thinking": False},
-                            response_format={"type": "json_object"}, messages=[{"role": "user", "content":
-                                getattr(args, "judging_instruction", "审核合成对话测试，不续写。只评判case.criterion里的明确条件，其他措辞不影响通过。不得添加额外条件：禁止追问某件旧事不等于禁止所有提问；“可以”不是“必须”。输出JSON "
-                                "{\"pass\":true或false,\"reason\":\"简短理由\"}。\n")
-                            +json.dumps({"case": case, "reply": answer}, ensure_ascii=False)}])
-                        judge_raw = verdict.choices[0].message.content
+                    # One unusable judgement used to leave pass=None and mark the whole nightly
+                    # run incomplete (2026-12-02); retry before giving up. Only a missing verdict
+                    # is retried: true and false both stop. In the nightly job the judge goes
+                    # through the parent's transport, whose call failures abort the child and are
+                    # retried by the runner, so here it is mostly a malformed reply.
+                    for attempt in range(JUDGE_ATTEMPTS):
                         try:
-                            assessment = json.loads(judge_raw)
-                            if not isinstance(assessment, dict) or type(assessment.get("pass")) is not bool:
-                                raise ValueError("Invalid assessment")
-                        except (ValueError, TypeError):
-                            # Retain the actual reply for review; missing judge evidence
-                            # is never a pass and must not erase the completed sample.
-                            assessment = {"pass": None, "reason": "invalid_model_judgement", "raw": judge_raw}
-                    except Exception as exc:
-                        assessment = {"pass": None, "reason": "judge_unavailable", "error_type": type(exc).__name__}
+                            verdict = await judge.chat.completions.create(model=args.judge_model, temperature=0,
+                                max_tokens=1200, extra_body={"enable_thinking": False},
+                                response_format={"type": "json_object"}, messages=[{"role": "user", "content":
+                                    getattr(args, "judging_instruction", "审核合成对话测试，不续写。只评判case.criterion里的明确条件，其他措辞不影响通过。不得添加额外条件：禁止追问某件旧事不等于禁止所有提问；“可以”不是“必须”。输出JSON "
+                                    "{\"pass\":true或false,\"reason\":\"简短理由\"}。\n")
+                                +json.dumps({"case": case, "reply": answer}, ensure_ascii=False)}])
+                            judge_raw = verdict.choices[0].message.content
+                            try:
+                                assessment = json.loads(judge_raw)
+                                if not isinstance(assessment, dict) or type(assessment.get("pass")) is not bool:
+                                    raise ValueError("Invalid assessment")
+                            except (ValueError, TypeError):
+                                # Retain the actual reply for review; missing judge evidence
+                                # is never a pass and must not erase the completed sample.
+                                assessment = {"pass": None, "reason": "invalid_model_judgement", "raw": judge_raw}
+                        except Exception as exc:
+                            assessment = {"pass": None, "reason": "judge_unavailable", "error_type": type(exc).__name__}
+                        if assessment["pass"] is not None:
+                            break
+                        if attempt + 1 < JUDGE_ATTEMPTS:
+                            await asyncio.sleep(JUDGE_RETRY_DELAY_S)
+                    assessment["judge_attempts"] = attempt + 1
                     report["runs"].append({"case": case["id"], "sample": sample, "reply": answer, "bubbles": texts,
                                            "location_queries": io.location_queries.await_count,
                                            "judge": assessment, "calls": captured, "response_diagnostics": captured_diagnostics})
