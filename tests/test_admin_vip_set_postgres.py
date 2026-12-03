@@ -15,13 +15,15 @@ async def test_admin_set_vip_until_writes_utc_and_clears(origins, monkeypatch):
     db, uid, *_ = origins
     monkeypatch.setattr(wallet, "db", db)
     try:
-        # 北京时间写入, 库里按 UTC 存; 读回来是同一个时刻
-        until = datetime(2026, 12, 2, 18, 30, tzinfo=timezone(timedelta(hours=8)))
+        # 北京时间写入, 库里按 UTC 存; 读回来是同一个时刻。到期时间要在未来:
+        # 原来写死 2026-12-02 18:30, 过了那天测试就失败 (2026-12-03 CI)
+        day = datetime.now(timezone.utc).date() + timedelta(days=30)
+        until = datetime(day.year, day.month, day.day, 18, 30, tzinfo=timezone(timedelta(hours=8)))
         result = await wallet.admin_set_vip_until(uid, until)
         assert result["is_vip"] is True
         assert datetime.fromisoformat(result["vip_until"]) == until
         stored = (await db.query_raw("SELECT vip_until::text AS t FROM user_wallets WHERE user_id = $1", uid))[0]
-        assert stored["t"].startswith("2026-12-02 10:30:00")
+        assert stored["t"].startswith(f"{day.isoformat()} 10:30:00")
 
         # 过去的时间 = 结束 VIP
         assert (await wallet.admin_set_vip_until(uid, datetime.now(timezone.utc) - timedelta(days=1)))["is_vip"] is False
