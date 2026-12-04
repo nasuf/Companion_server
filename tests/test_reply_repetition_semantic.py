@@ -253,6 +253,34 @@ async def test_cache_outage_still_embeds_and_request_errors_propagate(monkeypatc
         await semantic._embed_texts(["另一句话"])
 
 
+async def test_one_failed_batch_still_caches_the_batches_that_finished(monkeypatch):
+    from app.config import settings
+    from app.services.runtime import cache
+
+    store = {}
+
+    async def fake_get(namespace, identifier):
+        return store.get((namespace, identifier))
+
+    async def fake_set(namespace, identifier, value, ttl=0):
+        store[(namespace, identifier)] = value
+
+    async def half_down(texts):
+        if len(texts) == 1:
+            raise TimeoutError
+        return [[1.0] for _ in texts]
+
+    monkeypatch.undo()
+    monkeypatch.setattr(settings, "dashscope_api_key", "test-key")
+    monkeypatch.setattr(cache, "cache_get", fake_get)
+    monkeypatch.setattr(cache, "cache_set", fake_set)
+    monkeypatch.setattr(semantic, "_request", half_down)
+    texts = [f"新句子{i:02d}" for i in range(11)]
+    with pytest.raises(TimeoutError):  # 这一轮仍按出错放行
+        await semantic._embed_texts(texts)
+    assert sorted(i for _, i in store) == texts[:10]
+
+
 async def test_request_maps_by_index_records_usage_and_rejects_short_answers(monkeypatch):
     from app.services.llm import usage_tracker
 

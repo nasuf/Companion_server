@@ -103,9 +103,15 @@ async def _embed_texts(texts: list[str]) -> list[list[float]]:
     fresh: dict[str, list[float]] = {}
     if missing:
         batches = [missing[i:i + _EMBED_BATCH] for i in range(0, len(missing), _EMBED_BATCH)]
-        for batch, vectors in zip(batches, await asyncio.gather(*(_request(b) for b in batches))):
-            fresh.update(zip(batch, vectors))
+        results = await asyncio.gather(*(_request(b) for b in batches), return_exceptions=True)
+        failed = [r for r in results if isinstance(r, BaseException)]
+        for batch, vectors in zip(batches, results):
+            if not isinstance(vectors, BaseException):
+                fresh.update(zip(batch, vectors))
+        # 一批失败这一轮照样放行, 但已算好的批次先进缓存, 下一轮不用重算
         await _remember(fresh)
+        if failed:
+            raise failed[0]
     return [v if v is not None else fresh[t] for t, v in zip(texts, cached)]
 
 
