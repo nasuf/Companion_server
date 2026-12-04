@@ -47,6 +47,25 @@ def call(
     return json.loads(line)
 
 
+STYLE_JUDGE_ATTEMPTS = 3
+
+
+def _style_verdict(prompt, parse_verdict):
+    # Same rule as the temporal judge: only an unparseable verdict is retried,
+    # and a call failure still propagates to the runner's own retry.
+    for attempt in range(STYLE_JUDGE_ATTEMPTS):
+        value = call(
+            "dashscope",
+            "qwen3.5-flash",
+            [{"role": "user", "content": prompt}],
+            json_mode=True,
+        )
+        verdict = parse_verdict(value["text"])
+        if verdict is not None:
+            break
+    return verdict, attempt + 1
+
+
 def _safe_code(exc):
     # Our own identifier-shaped codes only; third-party messages are free text.
     code = exc.args[0] if type(exc) in (ValueError, RuntimeError) and exc.args else None
@@ -204,13 +223,7 @@ async def run(payload):
                     early=early,
                     late=result["reply"],
                 )
-                value = call(
-                    "dashscope",
-                    "qwen3.5-flash",
-                    [{"role": "user", "content": prompt}],
-                    json_mode=True,
-                )
-                verdict = parse_verdict(value["text"])
+                verdict, attempts = _style_verdict(prompt, parse_verdict)
                 passed = (
                     None
                     if verdict is None
@@ -222,6 +235,10 @@ async def run(payload):
                 "pass": passed,
                 "method": "existing_persona_anchor_and_voice_rules",
             }
+            if case["persona_probe"] == "style":
+                result["judge"]["judge_attempts"] = attempts
+                if passed is None:
+                    result["judge"]["reason"] = "invalid_model_judgement"
         return dict(
             reply=result["reply"],
             judge=result["judge"],

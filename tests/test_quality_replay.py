@@ -354,3 +354,25 @@ async def test_malformed_grounding_verdict_reaches_parent_as_retryable_code(monk
         await replay_turn({}, case, prompts, ["ark", "doubao-seed-2-0-lite-260228"])
     assert caught.value.code == "invalid_grounding_judgement"
     assert regression.is_transient(caught.value)
+
+
+@pytest.mark.parametrize(
+    "replies,attempts,verdict",
+    [
+        (['{"voice_consistent": false, "persona_match": true}'], 1, False),
+        (["不是JSON", '{"voice_consistent": true, "persona_match": true}'], 2, True),
+        (["坏", "{}", "还是坏"], 3, None),
+        (["null", "[true]", '{"voice_consistent": true, "persona_match": false}'], 3, True),
+    ],
+)
+def test_unparseable_style_verdict_is_retried_before_it_counts_as_unjudged(
+    monkeypatch, replies, attempts, verdict
+):
+    from evals.quality import child
+    from evals.persona_drift.judge import parse_verdict
+
+    sent = iter(replies)
+    monkeypatch.setattr(child, "call", lambda *a, **k: {"text": next(sent)})
+    got, used = child._style_verdict("prompt", parse_verdict)
+    assert used == attempts
+    assert (None if got is None else got["voice_consistent"]) is verdict

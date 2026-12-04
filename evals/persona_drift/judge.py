@@ -39,6 +39,8 @@ def parse_verdict(raw: str) -> dict | None:
         d = json.loads(t)
     except Exception:
         return None
+    if not isinstance(d, dict):
+        return None
     out = {}
     for k in ("voice_consistent", "persona_match"):
         v = d.get(k)
