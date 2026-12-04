@@ -351,14 +351,15 @@ async def settle_paid_order(
 
         is_trial = str(_field(order, "product_id")) == catalog.TRIAL_PRODUCT_ID
         if is_trial:
-            # 下单时的检查挡不住"先下两单再分别付款"：这里在钱包行锁内复核，
-            # 第二笔不发放、落 failed，由后台原路退回那 1 元。
+            # 下单时的检查挡不住"先下两单再分别付款"，也挡不住下单后在别的渠道
+            # 先成了会员：这里在钱包行锁内按下单时同一判据复核，不满足就不发放、
+            # 落 failed，由后台原路退回那 1 元。
             await wallet.ensure_wallet(user_id, client=tx)
             locked = await tx.query_raw(
-                "SELECT vip_trial_used FROM user_wallets WHERE user_id = $1 FOR UPDATE",
+                "SELECT vip_trial_used, vip_until FROM user_wallets WHERE user_id = $1 FOR UPDATE",
                 user_id,
             )
-            if locked and bool(_field(locked[0], "vip_trial_used")):
+            if locked and not wallet.vip_trial_available_from_row(locked[0]):
                 await tx.execute_raw(
                     """
                     UPDATE wechat_pay_orders

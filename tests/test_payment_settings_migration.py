@@ -82,28 +82,30 @@ async def test_payment_gate_upgrade_defaults_closed_and_preserves_wallet(tmp_pat
         await deploy(); await deploy()
         from app.services.payments import availability
         monkeypatch.setattr(availability, 'db', client)
-        # 安卓连续包月开关是之后新增的列，升级后默认关闭。
-        assert await availability.get_payment_settings() == {
+        # 安卓连续包月、支付宝开关是之后新增的列。连续包月升级后默认关闭；
+        # 支付宝默认开启（真正能否下单还要部署开关 ALIPAY_ENABLED）。
+        defaults = {
             'real_money_payments_enabled': False, 'wechat_pay_purchases_enabled': False,
-            'android_auto_renew_enabled': False}
-        for key in ('real_money_payments_enabled', 'wechat_pay_purchases_enabled', 'android_auto_renew_enabled'):
-            for enabled in (True, False):
+            'android_auto_renew_enabled': False, 'alipay_purchases_enabled': True}
+        assert await availability.get_payment_settings() == defaults
+        for key in defaults:
+            for enabled in (not defaults[key], defaults[key]):
                 settings = await availability.set_payment_settings(actor_id='synthetic-admin', **{key: enabled})
                 assert settings[key] is enabled
-                assert all(value is False for name, value in settings.items() if name != key)
+                assert all(value is defaults[name] for name, value in settings.items() if name != key)
                 assert (await client.systemconfig.find_unique(where={'id': 1})).offlineGiftEnabled is True
                 assert (await client.systemconfig.find_unique(where={'id': 1})).offlineActivityEnabled is True
         assert await client.query_raw('SELECT * FROM user_wallets WHERE user_id=$1', user.id) == before
         row = await client.systemconfig.find_unique(where={'id': 1})
         assert row.realMoneyPaymentsEnabled is False and row.wechatPayPurchasesEnabled is False
-        assert row.androidAutoRenewEnabled is False
+        assert row.androidAutoRenewEnabled is False and row.alipayPurchasesEnabled is True
         # 语音通话全局开关同样是之后新增的列：升级后默认关闭，切换只写它自己。
         from app.services.realtime_voice import feature_gate
         monkeypatch.setattr(feature_gate, 'db', client)
         assert await feature_gate.is_voice_call_enabled() is False
         await feature_gate.set_voice_call_enabled(enabled=True, actor_id='synthetic-admin')
         assert await feature_gate.is_voice_call_enabled() is True
-        assert all(value is False for value in (await availability.get_payment_settings()).values())
+        assert await availability.get_payment_settings() == defaults
         assert (await client.systemconfig.find_unique(where={'id': 1})).offlineGiftEnabled is True
         await feature_gate.set_voice_call_enabled(enabled=False, actor_id='synthetic-admin')
         assert await feature_gate.is_voice_call_enabled() is False

@@ -278,6 +278,7 @@ from app.api.public.notifications import router as notifications_router
 from app.api.public.offline import router as offline_router
 from app.api.public.iap import router as iap_router
 from app.api.public.wechat_pay import router as wechat_pay_router
+from app.api.public.alipay import router as alipay_router
 from app.api.public.iap_membership import router as iap_membership_router
 from app.api.realtime.ws import router as ws_router
 from app.api.realtime.voice import router as voice_ws_router
@@ -357,6 +358,7 @@ app.include_router(notifications_router)
 app.include_router(offline_router)
 app.include_router(iap_router)
 app.include_router(wechat_pay_router)
+app.include_router(alipay_router)
 app.include_router(iap_membership_router)
 app.include_router(ws_router)
 app.include_router(voice_ws_router)

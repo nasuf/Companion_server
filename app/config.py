@@ -7,6 +7,8 @@ from pydantic_settings import BaseSettings
 # 微信支付回调路由（app/api/public/wechat_pay.py 挂在 /pay/wechat 下）。定义在这里
 # 是为了让启动自检能校验 WECHATPAY_NOTIFY_URL，又不让配置模块反向依赖路由。
 WECHATPAY_NOTIFY_ROUTE_PATH = "/pay/wechat/notifications"
+# 支付宝回调路由（app/api/public/alipay.py 挂在 /pay/alipay 下）。同理由。
+ALIPAY_NOTIFY_ROUTE_PATH = "/pay/alipay/notifications"
 
 
 class Settings(BaseSettings):
@@ -420,6 +422,22 @@ class Settings(BaseSettings):
     wechatpay_notify_url: str = ""               # 支付/退款回调地址（必须 https）
     wechatpay_timeout_s: float = 8.0
 
+    # 支付宝 APP 支付（alipay.trade.app.pay）。安卓端在 App 内直接拉起支付宝，
+    # 与微信（服务号 H5）、Apple IAP 三者互不影响：各自商品目录、各自交易表，
+    # 只在 vip_until / 钞票余额上汇合。
+    # 私钥与支付宝公钥按微信支付的惯例走服务器文件路径，不进仓库也不进 .env。
+    alipay_enabled: bool = False
+    # 换 appid 前要先等在途订单到账或关单：通知和查单都只认当前 appid。
+    alipay_app_id: str = ""                      # 开放平台移动应用 appid
+    alipay_private_key_path: str = ""            # 应用私钥 PEM 路径（请求签名用）
+    alipay_public_key_path: str = ""             # 支付宝公钥 PEM 路径（回调/应答验签）
+    alipay_notify_url: str = ""                  # 异步通知地址（必须 https）
+    alipay_gateway: str = "https://openapi.alipay.com/gateway.do"
+    alipay_sandbox_gateway: str = "https://openapi-sandbox.dl.alipaydev.com/gateway.do"
+    alipay_use_sandbox: bool = False             # True 时走沙箱网关（签约前联调用）
+    alipay_seller_id: str = ""                   # 收款账号 pid（2088 开头），回调校验收款方
+    alipay_timeout_s: float = 8.0
+
     # Jamendo music integration. The client id is configured on the server;
     # Flutter receives normalized metadata plus Jamendo file endpoint URLs.
     jamendo_client_id: str = ""
@@ -718,6 +736,36 @@ class Settings(BaseSettings):
             if missing:
                 raise RuntimeError(
                     "Unsafe production config: WECHATPAY_ENABLED=true requires "
+                    + ", ".join(missing)
+                    + "."
+                )
+
+        if self.alipay_enabled:
+            missing = [
+                name
+                for name, value in (
+                    ("ALIPAY_APP_ID", self.alipay_app_id.strip()),
+                    ("ALIPAY_PRIVATE_KEY_PATH", self.alipay_private_key_path.strip()),
+                    ("ALIPAY_PUBLIC_KEY_PATH", self.alipay_public_key_path.strip()),
+                    # 官方要求到账时校验 seller_id；留空会整段跳过收款方校验。
+                    ("ALIPAY_SELLER_ID", self.alipay_seller_id.strip()),
+                )
+                if not value
+            ]
+            notify_url = self.alipay_notify_url.strip()
+            if not notify_url.startswith("https://"):
+                missing.append("ALIPAY_NOTIFY_URL(https)")
+            # 写错 path 时支付宝回调全部 404，只能靠查单兜底。
+            elif not urlparse(notify_url).path.rstrip("/").endswith(
+                ALIPAY_NOTIFY_ROUTE_PATH
+            ):
+                missing.append(f"ALIPAY_NOTIFY_URL(path *{ALIPAY_NOTIFY_ROUTE_PATH})")
+            # 沙箱网关收的是沙箱商户的钱：生产开着它等于真实用户付不了款。
+            if self.alipay_use_sandbox:
+                missing.append("ALIPAY_USE_SANDBOX=false")
+            if missing:
+                raise RuntimeError(
+                    "Unsafe production config: ALIPAY_ENABLED=true requires "
                     + ", ".join(missing)
                     + "."
                 )

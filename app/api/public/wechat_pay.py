@@ -42,6 +42,7 @@ from app.services.payments.availability import (
     require_wechat_pay_purchases,
     wechat_pay_purchases_enabled,
 )
+from app.services.payments.rate_limit import incr_window
 from app.services.payments.wechat import accounts, catalog, notifications, orders
 from app.services.payments.wechat.catalog import WechatProduct
 from app.services.payments.wechat.errors import (
@@ -82,9 +83,7 @@ _ORDER_RATE_PER_MINUTE = 10
 async def _enforce_order_rate_limit(user_id: str) -> None:
     redis = await get_redis()
     key = f"wechatpay:order:minute:{user_id}"
-    count = int(await redis.incr(key))
-    if count == 1:
-        await redis.expire(key, 60)
+    count = await incr_window(redis, key, seconds=60)
     if count > _ORDER_RATE_PER_MINUTE:
         raise HTTPException(status_code=429, detail="too_many_orders")
 

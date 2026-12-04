@@ -2434,6 +2434,8 @@ model SystemConfig {
   realMoneyPaymentsEnabled Boolean @default(false) @map("real_money_payments_enabled")
   // 服务号 H5 微信支付的新下单开关，与 Apple 分开。
   wechatPayPurchasesEnabled Boolean @default(false) @map("wechat_pay_purchases_enabled")
+  // 支付宝 APP 支付的新下单开关，与 Apple / 微信各自独立。
+  alipayPurchasesEnabled Boolean @default(true) @map("alipay_purchases_enabled")
   // 安卓端是否展示「连续包月」档位。安卓走服务号 H5 付款，没有自动续费能力，
   // 默认隐藏；iOS 不受此开关影响（Apple 订阅照常展示）。
   androidAutoRenewEnabled Boolean @default(false) @map("android_auto_renew_enabled")

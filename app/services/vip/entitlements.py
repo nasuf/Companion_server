@@ -208,10 +208,11 @@ async def _consumable_vip_segments(
 ) -> list[tuple[datetime, int]]:
     """所有渠道的一次性 VIP 购买 → (购买时间, 天数) 列表，按时间升序。
 
-    两个渠道各查自己的表（Apple 的 `iap_transactions`、微信的
-    `wechat_pay_orders`），在内存里按时间归并。天数在这里**不是**从目录现查的：
-    微信订单把 `vip_days` 快照在订单行上，所以后续改价或下架商品不会改写历史
-    权益；Apple 侧沿用原有的"按 product_id 查目录"方式不动。
+    三个渠道各查自己的表（Apple 的 `iap_transactions`、微信的
+    `wechat_pay_orders`、支付宝的 `alipay_orders`），在内存里按时间归并。天数
+    在这里**不是**从目录现查的：微信与支付宝订单把 `vip_days` 快照在订单行上，
+    所以后续改价或下架商品不会改写历史权益；Apple 侧沿用原有的"按 product_id
+    查目录"方式不动。
     """
     executor = client or db
     segments: list[tuple[datetime, int]] = []
@@ -245,7 +246,16 @@ async def _consumable_vip_segments(
         """,
         user_id,
     )
-    for row in wechat_rows:
+    alipay_rows = await executor.query_raw(
+        """
+        SELECT vip_days, COALESCE(success_time, granted_at, created_at) AS paid_at
+        FROM alipay_orders
+        WHERE user_id = $1 AND status = 'granted' AND vip_days > 0
+        ORDER BY COALESCE(success_time, granted_at, created_at) ASC, created_at ASC
+        """,
+        user_id,
+    )
+    for row in (*wechat_rows, *alipay_rows):
         days = int(_field(row, "vip_days") or 0)
         paid_at = as_utc(_field(row, "paid_at"))
         if days <= 0 or paid_at is None:

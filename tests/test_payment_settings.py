@@ -9,7 +9,8 @@ from app.services.payments import availability
 @pytest.fixture
 def gate_db(monkeypatch):
     row = SimpleNamespace(realMoneyPaymentsEnabled=False, wechatPayPurchasesEnabled=False,
-                          androidAutoRenewEnabled=False, offlineGiftEnabled=True)
+                          alipayPurchasesEnabled=False, androidAutoRenewEnabled=False,
+                          offlineGiftEnabled=True)
     async def save(*, where, data):
         for field, value in data['update'].items():
             setattr(row, field, value)
@@ -103,7 +104,7 @@ def test_apple_and_wechat_switches_are_independent(api_client, auth_header, gate
     r = api_client.put('/admin-api/payment-settings', headers=admin, json={'wechat_pay_purchases_enabled': True})
     assert r.status_code == 200
     assert r.json() == {'real_money_payments_enabled': False, 'wechat_pay_purchases_enabled': True,
-                        'android_auto_renew_enabled': False}
+                        'alipay_purchases_enabled': False, 'android_auto_renew_enabled': False}
     assert db.upsert.await_args.kwargs['data']['update'] == {'wechatPayPurchasesEnabled': True}
     assert row.realMoneyPaymentsEnabled is False
     # App 读的接口只有 Apple 的字段，形状和旧版一致。
@@ -148,22 +149,55 @@ async def test_service_rejects_unknown_or_empty_changes(gate_db, changes):
 
 
 def test_android_store_settings_expose_both_android_flags(api_client, auth_header, gate_db):
-    """安卓商城一次读两个开关；Apple 的开关不出现在里面。"""
+    """安卓商城一次读三个开关；Apple 的开关不出现在里面。"""
     row, _ = gate_db
     admin = auth_header('operator', role='admin')
     user = auth_header('shopper')
     assert api_client.get('/store/android-settings', headers=user).json() == {
-        'wechat_pay_purchases_enabled': False, 'android_auto_renew_enabled': False}
+        'wechat_pay_purchases_enabled': False, 'alipay_purchases_enabled': False,
+        'android_auto_renew_enabled': False}
     api_client.put('/admin-api/payment-settings', headers=admin,
                    json={'android_auto_renew_enabled': True})
     assert row.androidAutoRenewEnabled is True
-    # 只改安卓档位开关，微信支付与 Apple 开关都不动。
+    # 只改安卓档位开关，微信支付、支付宝与 Apple 开关都不动。
     assert row.wechatPayPurchasesEnabled is False
+    assert row.alipayPurchasesEnabled is False
     assert row.realMoneyPaymentsEnabled is False
     r = api_client.get('/store/android-settings', headers=user)
     assert r.headers['Cache-Control'] == 'no-store'
-    assert r.json() == {'wechat_pay_purchases_enabled': False, 'android_auto_renew_enabled': True}
+    assert r.json() == {'wechat_pay_purchases_enabled': False, 'alipay_purchases_enabled': False,
+                        'android_auto_renew_enabled': True}
     assert api_client.get('/store/android-settings').status_code == 401
+
+
+@pytest.mark.parametrize('deployed,expected', [(False, False), (True, True)])
+def test_android_alipay_flag_requires_deployment_switch(
+        api_client, auth_header, gate_db, monkeypatch, deployed, expected):
+    """后台开了支付宝但密钥没配（ALIPAY_ENABLED=false）时 App 不能露出入口。"""
+    from app.config import settings
+
+    row, _ = gate_db
+    row.alipayPurchasesEnabled = True
+    monkeypatch.setattr(settings, 'alipay_enabled', deployed)
+    body = api_client.get('/store/android-settings', headers=auth_header('shopper')).json()
+    assert body['alipay_purchases_enabled'] is expected
+
+
+@pytest.mark.asyncio
+async def test_alipay_gate_reads_its_own_column(gate_db):
+    """三个渠道各读自己那一列：微信或 Apple 开着也不代表支付宝可下单。"""
+    row, _ = gate_db
+    row.realMoneyPaymentsEnabled = row.wechatPayPurchasesEnabled = True
+    with pytest.raises(HTTPException) as error:
+        await availability.require_alipay_purchases()
+    assert error.value.status_code == 403
+    row.alipayPurchasesEnabled = True
+    row.realMoneyPaymentsEnabled = row.wechatPayPurchasesEnabled = False
+    await availability.require_alipay_purchases()
+    with pytest.raises(HTTPException):
+        await availability.require_wechat_pay_purchases()
+    with pytest.raises(HTTPException):
+        await availability.require_real_money_payments()
 
 
 def test_trial_purchase_permission_rejects_used_or_vip_accounts(api_client, auth_header, gate_db, monkeypatch):

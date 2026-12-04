@@ -476,6 +476,15 @@ def register_scheduler_jobs(scheduler):
         replace_existing=True,
         max_instances=1,
     )
+    # 支付宝通知同样可能迟到或丢失；官方要求主动查单兜底，兼顾超时未付订单关单。
+    scheduler.add_job(
+        _run_alipay_reconcile,
+        "interval",
+        minutes=5,
+        id="alipay_reconcile",
+        replace_existing=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         _run_expire_consumable_batches,
         "cron",
@@ -1433,6 +1442,61 @@ async def _run_wechat_pay_reconcile():
         )
 
     await _run_distributed_job("wechat_pay_reconcile", 280, _body)
+
+
+async def _run_alipay_reconcile():
+    """支付宝兜底: 主动查单结算丢失通知 + 关掉超时未付订单 + 重放失败通知.
+
+    ALIPAY_ENABLED 只管能不能下新单。关掉它时可能还有已付款、但通知丢了的
+    在途订单，所以只要查单需要的 appid 与两把密钥都还配着就继续对账；缺任何
+    一项时查单必然失败，跑了只会每 5 分钟报一次警。
+    """
+    from app.config import settings
+
+    query_config = (
+        settings.alipay_app_id,
+        settings.alipay_private_key_path,
+        settings.alipay_public_key_path,
+    )
+    if not all(value.strip() for value in query_config):
+        return
+
+    from app.services.payments.alipay.reconcile import (
+        reconcile_pending_orders,
+        retry_failed_notifications,
+    )
+
+    async def _body():
+        counts = await reconcile_pending_orders(limit=100)
+        retried_ok, retried_failed = await retry_failed_notifications(limit=50)
+        if counts["failed"] or retried_failed:
+            _job_failed(
+                "Alipay reconcile",
+                RuntimeError(
+                    f"{counts['failed']} order(s) and {retried_failed} notification(s) "
+                    "still failing"
+                ),
+            )
+        logger.info(
+            "[CRON] alipay_reconcile ok: settled=%s closed=%s pending=%s "
+            "failed=%s retried_ok=%s retried_failed=%s",
+            counts["settled"],
+            counts["closed"],
+            counts["pending"],
+            counts["failed"],
+            retried_ok,
+            retried_failed,
+            extra={
+                "event": EVT_SCHEDULER_JOB,
+                "task_name": "alipay_reconcile",
+                "phase": "ok",
+                **counts,
+                "retried_ok": retried_ok,
+                "retried_failed": retried_failed,
+            },
+        )
+
+    await _run_distributed_job("alipay_reconcile", 280, _body)
 
 
 async def _run_expire_consumable_batches():

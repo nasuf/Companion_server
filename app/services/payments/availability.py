@@ -18,8 +18,11 @@ logger = logging.getLogger(__name__)
 _FIELDS = {
     "real_money_payments_enabled": "realMoneyPaymentsEnabled",
     "wechat_pay_purchases_enabled": "wechatPayPurchasesEnabled",
+    "alipay_purchases_enabled": "alipayPurchasesEnabled",
     "android_auto_renew_enabled": "androidAutoRenewEnabled",
 }
+# 与 schema 默认值一致：system_config 行还没建时也按默认开启处理。
+_DEFAULT_ON = {"alipay_purchases_enabled": True}
 
 
 async def get_payment_settings() -> dict[str, bool]:
@@ -28,7 +31,10 @@ async def get_payment_settings() -> dict[str, bool]:
     except Exception as exc:
         logger.exception("payment availability read failed")
         raise HTTPException(503, "payment_settings_unavailable") from exc
-    return {key: bool(getattr(row, field, False)) for key, field in _FIELDS.items()}
+    return {
+        key: bool(getattr(row, field, _DEFAULT_ON.get(key, False)))
+        for key, field in _FIELDS.items()
+    }
 
 
 async def get_apple_purchase_settings() -> dict[str, bool]:
@@ -37,10 +43,11 @@ async def get_apple_purchase_settings() -> dict[str, bool]:
 
 
 async def get_android_store_settings() -> dict[str, bool]:
-    """安卓商城要的两个开关，一次读完：能否走服务号 H5 付款、是否展示连续包月。"""
+    """安卓商城要的开关，一次读完：服务号 H5 付款、支付宝付款、连续包月档位。"""
     settings = await get_payment_settings()
     return {
         "wechat_pay_purchases_enabled": settings["wechat_pay_purchases_enabled"],
+        "alipay_purchases_enabled": settings["alipay_purchases_enabled"],
         "android_auto_renew_enabled": settings["android_auto_renew_enabled"],
     }
 
@@ -55,6 +62,17 @@ async def require_real_money_payments() -> dict[str, bool]:
 
 async def wechat_pay_purchases_enabled() -> bool:
     return (await get_payment_settings())["wechat_pay_purchases_enabled"]
+
+
+async def alipay_purchases_enabled() -> bool:
+    return (await get_payment_settings())["alipay_purchases_enabled"]
+
+
+async def require_alipay_purchases() -> None:
+    # 与 Apple / 微信同一个错误码：客户端只需显示「支付暂未开放」，
+    # 用户不关心是哪个开关关着。
+    if not await alipay_purchases_enabled():
+        raise HTTPException(403, "real_money_payments_disabled")
 
 
 async def require_wechat_pay_purchases() -> None:

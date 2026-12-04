@@ -1,0 +1,512 @@
+"""支付宝 APP 支付端到端：真实路由 + 真实 PostgreSQL/Redis，只把支付宝网关换成假的。
+
+假网关不 mock 签名：用应用公钥校验每个请求，用"支付宝私钥"给应答和异步通知
+签名——与线上的密码学路径一致。下单、通知、结算、查单、关单、VIP 重算全部走
+生产代码和真实 SQL。
+
+需要隔离库：PROACTIVE_E2E_DATABASE_URL（/companion_proactive_e2e，已跑迁移）与
+PROACTIVE_E2E_REDIS_URL（本机）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import secrets
+import sys
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+from uuid import uuid4
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from fastapi import FastAPI
+from prisma import Prisma
+
+from app.config import settings
+
+APP_ID = "2021000000000e2e"
+SELLER_ID = "2088000000000e2e"
+NOTIFY_URL = "https://e2e.test/api/pay/alipay/notifications"
+CST = timezone(timedelta(hours=8))
+
+
+def _sign(key: rsa.RSAPrivateKey, content: str) -> str:
+    return base64.b64encode(key.sign(content.encode(), padding.PKCS1v15(), hashes.SHA256())).decode()
+
+
+def _verify(key: rsa.RSAPublicKey, content: str, signature: str) -> None:
+    # 抛 InvalidSignature 即测试失败：应用签名必须能被支付宝验过。
+    key.verify(base64.b64decode(signature), content.encode(), padding.PKCS1v15(), hashes.SHA256())
+
+
+@dataclass
+class FakeAlipay:
+    """openapi.alipay.com 的替身：验应用签名、签应答、造异步通知。"""
+
+    app_public: rsa.RSAPublicKey
+    alipay_key: rsa.RSAPrivateKey
+    # out_trade_no → 支付宝侧交易（用户打开收银台后才存在）
+    trades: dict[str, dict[str, Any]] = field(default_factory=dict)
+    calls: list[str] = field(default_factory=list)
+
+    def _response(self, method: str, payload: dict[str, Any]) -> httpx.Response:
+        inner = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        key = method.replace(".", "_") + "_response"
+        body = f'{{"{key}":{inner},"sign":"{_sign(self.alipay_key, inner)}"}}'
+        return httpx.Response(200, content=body.encode(), headers={"Content-Type": "application/json"})
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        from app.services.payments.alipay import transport
+
+        params = dict(parse_qsl(request.url.query.decode(), keep_blank_values=True))
+        params.update(parse_qsl(request.content.decode(), keep_blank_values=True))
+        assert params["app_id"] == APP_ID and params["sign_type"] == "RSA2"
+        _verify(self.app_public, transport.sign_content(params), params["sign"])
+        method = params["method"]
+        self.calls.append(method)
+        biz = json.loads(params["biz_content"])
+        trade = self.trades.get(biz["out_trade_no"])
+        if trade is None:
+            return self._response(
+                method,
+                {"code": "40004", "msg": "Business Failed", "sub_code": "ACQ.TRADE_NOT_EXIST",
+                 "sub_msg": "交易不存在"},
+            )
+        if method == "alipay.trade.query":
+            return self._response(method, {"code": "10000", "msg": "Success", **trade})
+        if method == "alipay.trade.close":
+            if trade["trade_status"] != "WAIT_BUYER_PAY":
+                return self._response(
+                    method, {"code": "40004", "msg": "Business Failed",
+                             "sub_code": "ACQ.TRADE_STATUS_ERROR", "sub_msg": "x"},
+                )
+            trade["trade_status"] = "TRADE_CLOSED"
+            return self._response(method, {"code": "10000", "msg": "Success",
+                                           "out_trade_no": biz["out_trade_no"]})
+        raise AssertionError(f"unexpected method {method}")
+
+    # ── 用户在支付宝里打开收银台 / 付款 ────────────────────
+    def open_cashier(self, order_string: str) -> dict[str, str]:
+        """模拟客户端 SDK 把 orderStr 交给支付宝：先验签，再建交易。"""
+        from app.services.payments.alipay import transport
+
+        params = dict(parse_qsl(order_string, keep_blank_values=True))
+        _verify(self.app_public, transport.sign_content(params), params["sign"])
+        assert params["notify_url"] == NOTIFY_URL
+        biz = json.loads(params["biz_content"])
+        datetime.strptime(biz["time_expire"], "%Y-%m-%d %H:%M:%S")
+        self.trades[biz["out_trade_no"]] = {
+            "out_trade_no": biz["out_trade_no"],
+            "total_amount": biz["total_amount"],
+            "trade_status": "WAIT_BUYER_PAY",
+        }
+        return params
+
+    def pay(self, out_trade_no: str) -> None:
+        trade = self.trades[out_trade_no]
+        trade["trade_status"] = "TRADE_SUCCESS"
+        trade["trade_no"] = "2026" + secrets.token_hex(12)
+        trade["send_pay_date"] = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
+
+    def notification(self, out_trade_no: str, /, **override: str) -> dict[str, str]:
+        trade = self.trades[out_trade_no]
+        params = {
+            "notify_type": "trade_status_sync",
+            "notify_id": secrets.token_hex(16),
+            "notify_time": datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
+            "app_id": APP_ID,
+            "seller_id": SELLER_ID,
+            "charset": "utf-8",
+            "version": "1.0",
+            "out_trade_no": out_trade_no,
+            "trade_no": trade.get("trade_no", ""),
+            "trade_status": trade["trade_status"],
+            "total_amount": trade["total_amount"],
+            "buyer_logon_id": "138****0000",
+            "gmt_payment": trade.get("send_pay_date", ""),
+            "subject": "伴生 · e2e",
+            **override,
+        }
+        from app.services.payments.alipay import transport
+
+        params["sign"] = _sign(self.alipay_key, transport.verify_content(params))
+        params["sign_type"] = "RSA2"
+        return params
+
+
+class _HttpxProxy:
+    """只替换 transport 模块里的 httpx.AsyncClient，测试自己的 ASGI 客户端不受影响。"""
+
+    def __init__(self, handler):
+        self._transport = httpx.MockTransport(handler)
+
+    def __getattr__(self, name):
+        return getattr(httpx, name)
+
+    def AsyncClient(self, **kwargs):  # noqa: N802 (与 httpx 同名)
+        return httpx.AsyncClient(transport=self._transport, **kwargs)
+
+
+@dataclass
+class World:
+    db: Prisma
+    http: httpx.AsyncClient
+    alipay: FakeAlipay
+    users: list[str]
+
+    def auth(self, user_id: str) -> dict[str, str]:
+        from app.services.auth import create_jwt
+
+        return {"Authorization": f"Bearer {create_jwt(user_id, 'user')}"}
+
+    async def make_user(self) -> str:
+        user = await self.db.user.create(data={"username": f"alipay-e2e-{uuid4().hex}", "role": "user"})
+        self.users.append(user.id)
+        return user.id
+
+    async def order(self, user_id: str, product_id: str, *, expect: int = 200) -> dict[str, Any]:
+        resp = await self.http.post(
+            "/pay/alipay/orders", json={"product_id": product_id}, headers=self.auth(user_id)
+        )
+        assert resp.status_code == expect, resp.text
+        return resp.json()
+
+    async def notify(self, params: dict[str, str]) -> httpx.Response:
+        return await self.http.post("/pay/alipay/notifications", data=params)
+
+    async def status(self, user_id: str, out_trade_no: str) -> httpx.Response:
+        return await self.http.get(f"/pay/alipay/orders/{out_trade_no}", headers=self.auth(user_id))
+
+    async def row(self, sql: str, *args) -> dict[str, Any]:
+        rows = await self.db.query_raw(sql, *args)
+        assert rows, sql
+        return rows[0]
+
+    async def age_order(self, out_trade_no: str, minutes: int) -> None:
+        await self.db.execute_raw(
+            "UPDATE alipay_orders SET created_at = created_at - make_interval(mins => $2::int),"
+            " updated_at = updated_at - make_interval(mins => $2::int) WHERE out_trade_no = $1",
+            out_trade_no, minutes,
+        )
+
+    async def settle_background(self) -> None:
+        from app.services.runtime.tasks import pending_background_tasks
+
+        pending = pending_background_tasks()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+
+@pytest.fixture
+async def world(monkeypatch, tmp_path):
+    url = os.environ.get("PROACTIVE_E2E_DATABASE_URL", "")
+    redis_url = os.environ.get("PROACTIVE_E2E_REDIS_URL", "")
+    if not url or not redis_url:
+        pytest.skip("Alipay e2e requires isolated PostgreSQL + Redis")
+    assert urlsplit(url).hostname in {"localhost", "127.0.0.1"}
+    assert urlsplit(url).path == "/companion_proactive_e2e"
+    assert urlsplit(redis_url).hostname in {"localhost", "127.0.0.1"}
+
+    import app.db as app_db
+    from app import redis_client
+    from app.api.public import alipay as pay_route
+    from app.services.payments.alipay import transport
+
+    database = Prisma(datasource={"url": url}, http={"trust_env": False})
+    await database.connect()
+    for module in list(sys.modules.values()):
+        if (getattr(module, "__name__", "") or "").startswith(("app.", "jobs.")) and isinstance(
+            getattr(module, "db", None), Prisma
+        ):
+            monkeypatch.setattr(module, "db", database)
+    monkeypatch.setattr(app_db, "db", database)
+    monkeypatch.setattr(redis_client, "_client", None)
+    monkeypatch.setattr(redis_client, "_pool", None)
+    monkeypatch.setattr(settings, "redis_url", redis_url)
+
+    app_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    alipay_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    (tmp_path / "app_private.pem").write_bytes(
+        app_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    (tmp_path / "alipay_public.pem").write_bytes(
+        alipay_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    for name, value in {
+        "jwt_secret": "alipay-e2e-" + "x" * 40,
+        "alipay_enabled": True,
+        "alipay_app_id": APP_ID,
+        "alipay_seller_id": SELLER_ID,
+        "alipay_private_key_path": str(tmp_path / "app_private.pem"),
+        "alipay_public_key_path": str(tmp_path / "alipay_public.pem"),
+        "alipay_notify_url": NOTIFY_URL,
+    }.items():
+        monkeypatch.setattr(settings, name, value)
+    transport.reset_key_cache()
+
+    alipay = FakeAlipay(app_public=app_key.public_key(), alipay_key=alipay_key)
+    monkeypatch.setattr(transport, "httpx", _HttpxProxy(alipay.handle))
+
+    fields = ("realMoneyPaymentsEnabled", "wechatPayPurchasesEnabled", "alipayPurchasesEnabled")
+    gate = await database.systemconfig.find_unique(where={"id": 1})
+    previous_gates = {f: bool(getattr(gate, f, False)) for f in fields}
+    # 只开支付宝：同时证明三个渠道的开关互不牵连。
+    gates = {"realMoneyPaymentsEnabled": False, "wechatPayPurchasesEnabled": False,
+             "alipayPurchasesEnabled": True}
+    await database.systemconfig.upsert(
+        where={"id": 1}, data={"create": {"id": 1, **gates}, "update": gates}
+    )
+
+    app = FastAPI()
+    app.include_router(pay_route.router)
+    users: list[str] = []
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://e2e.test"
+    ) as http:
+        world = World(database, http, alipay, users)
+        try:
+            yield world
+        finally:
+            await world.settle_background()
+            if users:
+                await database.execute_raw(
+                    "DELETE FROM alipay_notifications WHERE out_trade_no IN "
+                    "(SELECT out_trade_no FROM alipay_orders WHERE user_id = ANY($1::text[]))",
+                    users,
+                )
+                await database.execute_raw(
+                    "DELETE FROM wallet_ledger WHERE user_id = ANY($1::text[])", users
+                )
+                await database.execute_raw("DELETE FROM users WHERE id = ANY($1::text[])", users)
+            await database.systemconfig.update(where={"id": 1}, data=previous_gates)
+            await redis_client.close_redis()
+            transport.reset_key_cache()
+            await database.disconnect()
+
+
+# ── 用例 ───────────────────────────────────────────────────────
+
+
+async def test_buy_vip_and_tickets_via_notification(world: World):
+    user = await world.make_user()
+
+    vip = await world.order(user, "ali.vip.month")
+    assert vip["amount_fen"] == 3900
+    params = world.alipay.open_cashier(vip["order_string"])
+    biz = json.loads(params["biz_content"])
+    assert biz["total_amount"] == "39.00" and biz["product_code"] == "QUICK_MSECURITY_PAY"
+    assert (await world.status(user, vip["out_trade_no"])).json()["status"] == "created"
+
+    world.alipay.pay(vip["out_trade_no"])
+    notice = world.alipay.notification(vip["out_trade_no"])
+    resp = await world.notify(notice)
+    assert resp.status_code == 200 and resp.text == "success"
+    await world.settle_background()
+
+    state = (await world.status(user, vip["out_trade_no"])).json()
+    assert state["status"] == "granted" and state["vip_is_active"]
+    order = await world.row(
+        "SELECT trade_no, paid_amount_fen, raw_payload::text AS raw FROM alipay_orders "
+        "WHERE out_trade_no = $1", vip["out_trade_no"],
+    )
+    assert order["paid_amount_fen"] == 3900 and order["trade_no"]
+    assert "138****0000" not in order["raw"], "买家账号不能落库"
+    wallet = await world.row("SELECT vip_until FROM user_wallets WHERE user_id = $1", user)
+    assert wallet["vip_until"] is not None
+
+    # 同一通知重放：仍回 success，不重复发放。
+    again = await world.notify(notice)
+    assert again.text == "success"
+
+    tickets = await world.order(user, "ali.ticket.80")
+    world.alipay.open_cashier(tickets["order_string"])
+    world.alipay.pay(tickets["out_trade_no"])
+    assert (await world.notify(world.alipay.notification(tickets["out_trade_no"]))).text == "success"
+    # 支付宝重推一条新 notify_id 的同一笔：业务层按订单幂等。
+    assert (await world.notify(world.alipay.notification(tickets["out_trade_no"]))).text == "success"
+    ledger = await world.row(
+        "SELECT COUNT(*)::int AS n FROM wallet_ledger "
+        "WHERE user_id = $1 AND source = 'alipay'", user,
+    )
+    assert ledger["n"] == 1
+    balance = await world.row("SELECT ticket_balance FROM user_wallets WHERE user_id = $1", user)
+    assert int(balance["ticket_balance"]) >= 80
+
+
+async def test_forged_or_mismatched_notifications_never_grant(world: World):
+    user = await world.make_user()
+    order = await world.order(user, "ali.ticket.10")
+    world.alipay.open_cashier(order["order_string"])
+    world.alipay.pay(order["out_trade_no"])
+
+    # 1. 签名后篡改金额 → 验签失败
+    tampered = world.alipay.notification(order["out_trade_no"])
+    tampered["total_amount"] = "0.01"
+    resp = await world.notify(tampered)
+    assert resp.status_code == 400 and resp.text == "fail"
+
+    # 2. 合法签名但发给别的应用 → 拒绝
+    other_app = world.alipay.notification(order["out_trade_no"], app_id="2021999999999999")
+    assert (await world.notify(other_app)).text == "fail"
+
+    # 3. 合法签名、金额不符 → 落 failed，不发放，回 success 让支付宝停推
+    wrong_amount = world.alipay.notification(order["out_trade_no"], total_amount="2.00")
+    assert (await world.notify(wrong_amount)).text == "success"
+    row = await world.row(
+        "SELECT status, fail_reason FROM alipay_orders WHERE out_trade_no = $1", order["out_trade_no"]
+    )
+    assert row == {"status": "failed", "fail_reason": "amount_mismatch"}
+    ledger = await world.row(
+        "SELECT COUNT(*)::int AS n FROM wallet_ledger WHERE user_id = $1 AND source = 'alipay'", user
+    )
+    assert ledger["n"] == 0
+
+    # 4. 未知订单号 → 回 success（不让支付宝无限重推），不产生任何发放
+    unknown = world.alipay.notification(order["out_trade_no"], out_trade_no="AL_NOT_OURS")
+    assert (await world.notify(unknown)).text == "success"
+
+
+async def test_notification_without_seller_id_is_rejected(world: World):
+    user = await world.make_user()
+    order = await world.order(user, "ali.ticket.10")
+    world.alipay.open_cashier(order["order_string"])
+    world.alipay.pay(order["out_trade_no"])
+    notice = world.alipay.notification(order["out_trade_no"], seller_id="")
+    resp = await world.notify(notice)
+    assert resp.status_code == 400 and resp.text == "fail"
+    row = await world.row("SELECT status FROM alipay_orders WHERE out_trade_no = $1", order["out_trade_no"])
+    assert row["status"] == "created"
+
+
+async def test_order_rate_limit_window_always_expires(world: World):
+    from app.redis_client import get_redis
+    from app.services.payments.rate_limit import incr_window
+
+    redis = await get_redis()
+    key = f"alipay-e2e:rate:{uuid4().hex}"
+    # 模拟旧写法留下的无 TTL 计数：下一次计数要把过期时间补上。
+    await redis.set(key, 3)
+    assert await incr_window(redis, key, seconds=60) == 4
+    assert 0 < await redis.ttl(key) <= 60
+    assert await incr_window(redis, key, seconds=60) == 5
+    await redis.delete(key)
+
+
+async def test_seller_mismatch_is_rejected(world: World):
+    user = await world.make_user()
+    order = await world.order(user, "ali.ticket.10")
+    world.alipay.open_cashier(order["order_string"])
+    world.alipay.pay(order["out_trade_no"])
+    notice = world.alipay.notification(order["out_trade_no"], seller_id="2088111111111111")
+    assert (await world.notify(notice)).text == "success"
+    row = await world.row(
+        "SELECT status, fail_reason FROM alipay_orders WHERE out_trade_no = $1", order["out_trade_no"]
+    )
+    assert row == {"status": "failed", "fail_reason": "seller_id_mismatch"}
+
+
+async def test_trial_is_once_per_account_even_with_two_open_orders(world: World):
+    user = await world.make_user()
+    first = await world.order(user, "ali.vip.trial")
+    second = await world.order(user, "ali.vip.trial")  # 先下两单再分别付款
+    for order in (first, second):
+        world.alipay.open_cashier(order["order_string"])
+        world.alipay.pay(order["out_trade_no"])
+        assert (await world.notify(world.alipay.notification(order["out_trade_no"]))).text == "success"
+    await world.settle_background()
+
+    statuses = [
+        (await world.row("SELECT status, fail_reason FROM alipay_orders WHERE out_trade_no = $1",
+                         o["out_trade_no"]))
+        for o in (first, second)
+    ]
+    assert statuses[0]["status"] == "granted"
+    assert statuses[1] == {"status": "failed", "fail_reason": "trial_already_used"}
+    # 已体验 + 当前是 VIP：再下单直接 409。
+    await world.order(user, "ali.vip.trial", expect=409)
+
+
+async def test_trial_paid_after_becoming_vip_elsewhere_is_not_granted(world: World):
+    """下体验单时还不是会员，付款前在别的渠道买了会员：结算按下单同一判据拒发。"""
+    user = await world.make_user()
+    order = await world.order(user, "ali.vip.trial")
+    await world.db.execute_raw(
+        "UPDATE user_wallets SET vip_until = NOW() + INTERVAL '30 days' WHERE user_id = $1", user
+    )
+    world.alipay.open_cashier(order["order_string"])
+    world.alipay.pay(order["out_trade_no"])
+    assert (await world.notify(world.alipay.notification(order["out_trade_no"]))).text == "success"
+    await world.settle_background()
+    row = await world.row(
+        "SELECT status, fail_reason FROM alipay_orders WHERE out_trade_no = $1", order["out_trade_no"]
+    )
+    assert row == {"status": "failed", "fail_reason": "trial_already_used"}
+    wallet = await world.row("SELECT vip_trial_used FROM user_wallets WHERE user_id = $1", user)
+    assert wallet["vip_trial_used"] is False
+
+
+async def test_lost_notification_is_settled_by_reconcile_and_stale_orders_close(world: World):
+    from app.services.payments.alipay import reconcile
+
+    user = await world.make_user()
+    paid = await world.order(user, "ali.vip.quarter")
+    world.alipay.open_cashier(paid["order_string"])
+    world.alipay.pay(paid["out_trade_no"])  # 付了，但通知丢了
+
+    never_opened = await world.order(user, "ali.ticket.10")  # 从没打开收银台
+    abandoned = await world.order(user, "ali.ticket.80")  # 打开了没付
+    world.alipay.open_cashier(abandoned["order_string"])
+
+    for order in (paid, never_opened, abandoned):
+        await world.age_order(order["out_trade_no"], 5)
+    counts = await reconcile.reconcile_pending_orders()
+    assert counts["settled"] == 1 and counts["failed"] == 0
+    assert (await world.status(user, paid["out_trade_no"])).json()["status"] == "granted"
+
+    # 超过关单阈值：没开过收银台的直接关；开了没付的先调支付宝关单再落 closed。
+    for order in (never_opened, abandoned):
+        await world.age_order(order["out_trade_no"], reconcile.CLOSE_AFTER_MINUTES + 1)
+    counts = await reconcile.reconcile_pending_orders()
+    assert counts["closed"] == 2 and counts["failed"] == 0
+    assert world.alipay.trades[abandoned["out_trade_no"]]["trade_status"] == "TRADE_CLOSED"
+    for order in (never_opened, abandoned):
+        assert (await world.status(user, order["out_trade_no"])).json()["status"] == "closed"
+
+
+async def test_payment_after_local_close_still_grants(world: World):
+    """关单与付款竞态：我方已 closed，支付宝随后确认付款成功，必须照常发放。"""
+    from app.services.payments.alipay import orders
+
+    user = await world.make_user()
+    order = await world.order(user, "ali.ticket.10")
+    world.alipay.open_cashier(order["order_string"])
+    await orders.mark_order_closed(order["out_trade_no"], reason="test")
+    world.alipay.pay(order["out_trade_no"])
+    assert (await world.notify(world.alipay.notification(order["out_trade_no"]))).text == "success"
+    assert (await world.status(user, order["out_trade_no"])).json()["status"] == "granted"
+
+
+async def test_order_access_and_switches(world: World, monkeypatch):
+    owner = await world.make_user()
+    stranger = await world.make_user()
+    order = await world.order(owner, "ali.ticket.10")
+    assert (await world.status(stranger, order["out_trade_no"])).status_code == 404
+    await world.order(owner, "ali.nope", expect=404)
+
+    await world.db.systemconfig.update(where={"id": 1}, data={"alipayPurchasesEnabled": False})
+    await world.order(owner, "ali.ticket.10", expect=403)
+
+    monkeypatch.setattr(settings, "alipay_enabled", False)
+    await world.order(owner, "ali.ticket.10", expect=503)
