@@ -214,3 +214,178 @@ def test_time_roundtrip_is_beijing_time():
     assert text == "2026-12-04 08:00:00"
     assert transport.parse_time(text) == moment
     assert transport.parse_time("garbage") is None
+
+
+# ── 密钥加载与网关调用的失败分支 ─────────────────────────────
+
+
+def _use_private_key_file(monkeypatch, path):
+    monkeypatch.setattr(settings, "alipay_private_key_path", str(path))
+    transport.reset_key_cache()
+
+
+def _use_public_key_file(monkeypatch, path):
+    monkeypatch.setattr(settings, "alipay_public_key_path", str(path))
+    transport.reset_key_cache()
+
+
+def test_unreadable_private_key_is_config_error(monkeypatch, tmp_path):
+    _use_private_key_file(monkeypatch, tmp_path / "missing.pem")
+    with pytest.raises(AlipayConfigError, match="不可读"):
+        transport.sign("x")
+    transport.reset_key_cache()
+
+
+def test_garbage_private_key_is_config_error(monkeypatch, tmp_path):
+    (tmp_path / "bad.txt").write_text("not-a-key")
+    _use_private_key_file(monkeypatch, tmp_path / "bad.txt")
+    with pytest.raises(AlipayConfigError, match="无法解析"):
+        transport.sign("x")
+    transport.reset_key_cache()
+
+
+def test_non_rsa_private_key_is_rejected(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    (tmp_path / "ec.pem").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    _use_private_key_file(monkeypatch, tmp_path / "ec.pem")
+    with pytest.raises(AlipayConfigError, match="不是 RSA 私钥"):
+        transport.sign("x")
+    transport.reset_key_cache()
+
+
+def test_public_key_errors_are_config_errors(monkeypatch, tmp_path):
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    monkeypatch.setattr(settings, "alipay_public_key_path", "")
+    transport.reset_key_cache()
+    with pytest.raises(AlipayConfigError, match="未配置"):
+        transport.verify("x", "c2ln")
+
+    (tmp_path / "bad.txt").write_text("not-a-key")
+    _use_public_key_file(monkeypatch, tmp_path / "bad.txt")
+    with pytest.raises(AlipayConfigError, match="无法解析"):
+        transport.verify("x", "c2ln")
+
+    ec_public = ec.generate_private_key(ec.SECP256R1()).public_key()
+    (tmp_path / "ec.pem").write_bytes(
+        ec_public.public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    _use_public_key_file(monkeypatch, tmp_path / "ec.pem")
+    with pytest.raises(AlipayConfigError, match="不是 RSA 公钥"):
+        transport.verify("x", "c2ln")
+    transport.reset_key_cache()
+
+
+def test_missing_app_id_is_config_error(monkeypatch):
+    monkeypatch.setattr(settings, "alipay_app_id", " ")
+    with pytest.raises(AlipayConfigError, match="ALIPAY_APP_ID"):
+        transport.build_app_pay_order_string(biz_content={}, notify_url="https://x/y")
+
+
+def test_gateway_url_follows_sandbox_switch(monkeypatch):
+    monkeypatch.setattr(settings, "alipay_use_sandbox", True)
+    assert transport.gateway_url() == settings.alipay_sandbox_gateway.strip()
+    monkeypatch.setattr(settings, "alipay_use_sandbox", False)
+    assert transport.gateway_url() == settings.alipay_gateway.strip()
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "2026/12/04 08:00", 123])
+def test_parse_time_returns_none_for_bad_input(value):
+    assert transport.parse_time(value) is None
+
+
+@pytest.mark.parametrize("fen", [0, -1])
+def test_yuan_rejects_non_positive(fen):
+    with pytest.raises(ValueError):
+        transport.yuan(fen)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "not json",
+        '{"alipay_trade_query_response":"x","sign":"S"}',
+        '{"alipay_trade_query_response" :{"code":"10000"',
+    ],
+)
+def test_extract_signed_response_rejects_malformed(text):
+    with pytest.raises(AlipayUpstreamError):
+        transport.extract_signed_response(text, "alipay.trade.query")
+
+
+class _FakeHttpx:
+    """只替换 transport 模块里的 httpx.AsyncClient。"""
+
+    def __init__(self, handler):
+        import httpx
+
+        self._httpx = httpx
+        self._transport = httpx.MockTransport(handler)
+
+    def __getattr__(self, name):
+        return getattr(self._httpx, name)
+
+    def AsyncClient(self, **kwargs):  # noqa: N802 (与 httpx 同名)
+        return self._httpx.AsyncClient(transport=self._transport, **kwargs)
+
+
+def _signed_gateway_body(alipay_key, inner: dict) -> str:
+    content = json.dumps(inner, separators=(",", ":"))
+    return json.dumps(
+        {"alipay_trade_query_response": "__INNER__", "sign": _alipay_sign(alipay_key, content)}
+    ).replace('"__INNER__"', content)
+
+
+async def test_call_returns_verified_response(keys, alipay_key, monkeypatch):
+    import httpx
+
+    inner = {"code": "10000", "msg": "Success", "trade_status": "TRADE_SUCCESS"}
+    monkeypatch.setattr(
+        transport,
+        "httpx",
+        _FakeHttpx(lambda request: httpx.Response(200, text=_signed_gateway_body(alipay_key, inner))),
+    )
+    result = await transport.call("alipay.trade.query", biz_content={"out_trade_no": "AL1"})
+    assert result["trade_status"] == "TRADE_SUCCESS"
+
+
+async def test_call_raises_business_error_with_sub_code(keys, alipay_key, monkeypatch):
+    import httpx
+
+    inner = {"code": "40004", "msg": "Business Failed", "sub_code": "ACQ.TRADE_NOT_EXIST",
+             "sub_msg": "交易不存在"}
+    monkeypatch.setattr(
+        transport,
+        "httpx",
+        _FakeHttpx(lambda request: httpx.Response(200, text=_signed_gateway_body(alipay_key, inner))),
+    )
+    with pytest.raises(AlipayUpstreamError) as info:
+        await transport.call("alipay.trade.query", biz_content={"out_trade_no": "AL1"})
+    assert info.value.sub_code == "ACQ.TRADE_NOT_EXIST"
+
+
+async def test_call_maps_transport_and_http_errors(keys, monkeypatch):
+    import httpx
+
+    def boom(request):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(transport, "httpx", _FakeHttpx(boom))
+    with pytest.raises(AlipayUpstreamError, match="ConnectError"):
+        await transport.call("alipay.trade.query", biz_content={})
+
+    monkeypatch.setattr(
+        transport, "httpx", _FakeHttpx(lambda request: httpx.Response(502, text="bad gateway"))
+    )
+    with pytest.raises(AlipayUpstreamError, match="HTTP 502"):
+        await transport.call("alipay.trade.query", biz_content={})
