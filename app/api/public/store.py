@@ -3,7 +3,6 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from app.api.jwt_auth import require_user
-from app.config import settings
 from app.models.store_inventory import (
     StoreBundlePurchaseRequest,
     StoreBundlePurchaseResponse,
@@ -25,13 +24,9 @@ async def get_android_store_flags(
 ):
     """安卓商城开关：服务号 H5 付款入口 + 支付宝付款 + 连续包月档位。iOS 不读这个接口。"""
     response.headers["Cache-Control"] = "no-store"
-    flags = await get_android_store_settings()
-    # 支付宝在 App 内直接下单：密钥没配好（部署开关关着）时不能露出入口，
-    # 否则用户点了只会拿到 503。
-    flags["alipay_purchases_enabled"] = (
-        flags["alipay_purchases_enabled"] and settings.alipay_enabled
-    )
-    return flags
+    # 支付宝入口只跟后台开关走：商户配置（ALIPAY_ENABLED）没就绪时也要能露出
+    # 入口供提交审核截图，此时下单返回 503，App 提示稍后重试。
+    return await get_android_store_settings()
 
 
 @router.get("/inventory", response_model=StoreInventoryResponse)

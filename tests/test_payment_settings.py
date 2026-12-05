@@ -170,17 +170,18 @@ def test_android_store_settings_expose_both_android_flags(api_client, auth_heade
     assert api_client.get('/store/android-settings').status_code == 401
 
 
-@pytest.mark.parametrize('deployed,expected', [(False, False), (True, True)])
-def test_android_alipay_flag_requires_deployment_switch(
-        api_client, auth_header, gate_db, monkeypatch, deployed, expected):
-    """后台开了支付宝但密钥没配（ALIPAY_ENABLED=false）时 App 不能露出入口。"""
+@pytest.mark.parametrize('deployed', [False, True])
+def test_android_alipay_flag_follows_admin_switch_only(
+        api_client, auth_header, gate_db, monkeypatch, deployed):
+    """商户配置未就绪（ALIPAY_ENABLED=false）时入口也照后台开关露出，供审核截图。"""
     from app.config import settings
 
     row, _ = gate_db
-    row.alipayPurchasesEnabled = True
     monkeypatch.setattr(settings, 'alipay_enabled', deployed)
-    body = api_client.get('/store/android-settings', headers=auth_header('shopper')).json()
-    assert body['alipay_purchases_enabled'] is expected
+    for switch in (True, False):
+        row.alipayPurchasesEnabled = switch
+        body = api_client.get('/store/android-settings', headers=auth_header('shopper')).json()
+        assert body['alipay_purchases_enabled'] is switch
 
 
 @pytest.mark.asyncio
