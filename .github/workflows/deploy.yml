@@ -327,6 +327,13 @@ jobs:
             WECHATPAY_PUBLIC_KEY_PATH=${{ vars.WECHATPAY_PUBLIC_KEY_PATH || '/app/companion-secrets/wechatpay/pub_key.pem' }}
             WECHATPAY_API_V3_KEY=${{ secrets.WECHATPAY_API_V3_KEY }}
             WECHATPAY_NOTIFY_URL=${{ vars.WECHATPAY_NOTIFY_URL }}
+            ALIPAY_ENABLED=${{ vars.ALIPAY_ENABLED || 'false' }}
+            ALIPAY_APP_ID=${{ vars.ALIPAY_APP_ID }}
+            ALIPAY_PRIVATE_KEY_PATH=${{ vars.ALIPAY_PRIVATE_KEY_PATH || '/app/companion-secrets/alipay/app_private_key.txt' }}
+            ALIPAY_PUBLIC_KEY_PATH=${{ vars.ALIPAY_PUBLIC_KEY_PATH || '/app/companion-secrets/alipay/alipay_public_key.txt' }}
+            ALIPAY_NOTIFY_URL=${{ vars.ALIPAY_NOTIFY_URL }}
+            ALIPAY_SELLER_ID=${{ vars.ALIPAY_SELLER_ID }}
+            ALIPAY_USE_SANDBOX=${{ vars.ALIPAY_USE_SANDBOX || 'false' }}
             NOTIFICATION_MAX_ATTEMPTS=${{ vars.NOTIFICATION_MAX_ATTEMPTS || '3' }}
             NOTIFICATION_DISPATCH_BATCH_SIZE=${{ vars.NOTIFICATION_DISPATCH_BATCH_SIZE || '50' }}
             EOF
@@ -424,6 +431,7 @@ jobs:
             fi
 
             bash scripts/deploy_wechatpay_preflight.sh
+            bash scripts/deploy_alipay_preflight.sh
 
             source scripts/deploy_apns_preflight.sh
 
