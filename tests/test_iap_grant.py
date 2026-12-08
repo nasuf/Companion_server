@@ -399,8 +399,9 @@ async def test_recompute_sets_vip_until_to_entitlement_end(monkeypatch):
 async def test_refund_consumable_month_keeps_quarter_floor(monkeypatch):
     from datetime import timedelta
 
-    month_at = datetime(2026, 9, 6, 10, 7, 40, tzinfo=timezone.utc)
-    quarter_at = datetime(2026, 9, 6, 10, 37, 50, tzinfo=timezone.utc)
+    # 相对当前时间取购买日：季卡权益必须还没到期，否则重算会落到 now。
+    month_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(days=30)
+    quarter_at = month_at + timedelta(minutes=30)
     expected = month_at + timedelta(days=31 + 93)
     long_until = expected + timedelta(days=1)
 

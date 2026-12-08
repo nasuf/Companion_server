@@ -185,7 +185,8 @@ class _GbkZipInfo(zipfile.ZipInfo):
     """像支付宝那样把文件名按 GBK 原样写入、不置 UTF-8 标志位。"""
 
     def _encodeFilenameFlags(self):  # noqa: N802 (覆盖 zipfile 私有方法)
-        return self.filename.encode("gbk"), self.flag_bits
+        # 3.13.18 起 writestr 默认置 UTF-8 位，要显式清掉。
+        return self.filename.encode("gbk"), self.flag_bits & ~0x800
 
 
 def alipay_bill_zip(rows, *, detail_name="20881234_20261207_业务明细.csv", extra_files=()):
