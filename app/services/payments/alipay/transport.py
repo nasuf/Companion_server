@@ -24,7 +24,7 @@ import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
-from urllib.parse import quote_plus
+from urllib.parse import quote_plus, urlsplit
 
 import httpx
 from cryptography.hazmat.primitives import hashes, serialization
@@ -146,11 +146,14 @@ def format_time(moment: datetime) -> str:
 
 
 def parse_time(value: Any) -> datetime | None:
-    """解析通知里的 gmt_payment 等北京时间。失败不致命，置空即可。"""
+    """解析通知里的 gmt_payment 等北京时间。失败不致命，置空即可。
+
+    退款通知的 gmt_refund 带毫秒（``2018-08-26 10:34:44.340``），按秒截断。
+    """
     if not isinstance(value, str) or not value.strip():
         return None
     try:
-        return datetime.strptime(value.strip(), _TIME_FORMAT).replace(tzinfo=_CST)
+        return datetime.strptime(value.strip().split(".")[0], _TIME_FORMAT).replace(tzinfo=_CST)
     except ValueError:
         logger.warning("alipay unparsable timestamp")
         return None
@@ -358,3 +361,25 @@ async def call(method: str, *, biz_content: dict[str, Any]) -> dict[str, Any]:
             message=result.get("sub_msg") if isinstance(result.get("sub_msg"), str) else None,
         )
     return result
+
+
+# 账单下载地址的域名白名单（生产 dwbillcenter.alipay.com，沙箱在 alipaydev.com 下）。
+_BILL_HOST_SUFFIXES = (".alipay.com", ".alipaydev.com")
+
+
+async def download(url: str) -> bytes:
+    """下载 bill_download_url 指向的账单压缩包（地址自带签名，30 秒内有效）。"""
+    host = (urlsplit(url.strip()).hostname or "").lower()
+    if urlsplit(url.strip()).scheme != "https" or not host.endswith(_BILL_HOST_SUFFIXES):
+        raise AlipayUpstreamError("账单下载地址不是支付宝域名")
+    timeout = httpx.Timeout(settings.alipay_timeout_s, connect=3.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            response = await client.get(url.strip(), headers={"User-Agent": "companion-server/alipay"})
+    except httpx.HTTPError as exc:
+        raise AlipayUpstreamError(f"支付宝账单下载失败: {type(exc).__name__}") from exc
+    if response.status_code >= 400:
+        raise AlipayUpstreamError(
+            f"支付宝账单下载返回 HTTP {response.status_code}", status_code=response.status_code
+        )
+    return response.content

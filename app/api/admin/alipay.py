@@ -4,12 +4,14 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from app.api.admin import payment_audit
 from app.api.jwt_auth import require_admin_jwt
 from app.models.alipay import (
     AdminAlipayOrderList,
     AdminAlipayRefundRequest,
     AdminAlipayRefundResponse,
 )
+from app.services.payments import audit
 from app.services.payments.alipay import admin as alipay_admin
 from app.services.payments.alipay import refunds
 from app.services.payments.alipay.errors import (
@@ -26,6 +28,7 @@ router = APIRouter(
     tags=["admin", "alipay"],
     dependencies=[Depends(require_admin_jwt)],
 )
+payment_audit.register(router, channel=audit.ALIPAY, bill_channel="alipay")
 
 
 @router.get("/orders", response_model=AdminAlipayOrderList)

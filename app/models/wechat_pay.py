@@ -87,6 +87,9 @@ class AdminWechatPayOrderItem(BaseModel):
     trade_state: str | None = None
     refunded_fen: int = 0
     fail_reason: str | None = None
+    # 最近一张退款单：pending 表示结果待确认（cron 会查询 / 原号重提）。
+    refund_status: str | None = None
+    refund_fail_reason: str | None = None
     # 回调是否到达、是否处理成功——区分"没收到回调"和"收到但处理失败"。
     notification_count: int = 0
     last_notification_at: str | None = None

@@ -60,7 +60,8 @@ async def list_orders(
                o.amount_fen, o.paid_amount_fen, o.vip_days, o.ticket_amount,
                o.status, o.trade_state, o.refunded_fen, o.fail_reason,
                o.success_time, o.granted_at, o.created_at,
-               n.notification_count, n.last_notification_at, n.last_notification_error
+               n.notification_count, n.last_notification_at, n.last_notification_error,
+               r.status AS refund_status, r.fail_reason AS refund_fail_reason
         FROM wechat_pay_orders o
         LEFT JOIN users u ON u.id = o.user_id
         LEFT JOIN LATERAL (
@@ -71,6 +72,11 @@ async def list_orders(
             FROM wechat_pay_notifications
             WHERE out_trade_no = o.out_trade_no
         ) n ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT status, fail_reason FROM wechat_pay_refunds
+            WHERE out_trade_no = o.out_trade_no
+            ORDER BY created_at DESC LIMIT 1
+        ) r ON TRUE
         WHERE ($1::text IS NULL OR o.status = $1)
           AND ($2::text IS NULL OR o.user_id = $2)
           AND (
@@ -130,6 +136,8 @@ async def list_orders(
                 "trade_state": _field(row, "trade_state"),
                 "refunded_fen": int(_field(row, "refunded_fen") or 0),
                 "fail_reason": _field(row, "fail_reason"),
+                "refund_status": _field(row, "refund_status"),
+                "refund_fail_reason": _field(row, "refund_fail_reason"),
                 "notification_count": int(_field(row, "notification_count") or 0),
                 "last_notification_at": _iso(_field(row, "last_notification_at")),
                 "last_notification_error": _field(row, "last_notification_error"),

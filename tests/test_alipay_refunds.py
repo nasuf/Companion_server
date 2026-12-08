@@ -326,6 +326,66 @@ async def test_reconcile_counts_still_pending_and_survives_touch_failure(
     assert counts == {"scanned": 1, "settled": 0, "pending": 1, "failed": 0}
 
 
+# ── apply_refund_notification（退款通知 / 商家平台外部退款） ────
+
+
+def _notify(**override):
+    params = {
+        "out_trade_no": "AL1",
+        "out_biz_no": "AR1",
+        "trade_status": "TRADE_CLOSED",
+        "refund_fee": "39.00",
+        "gmt_refund": "2026-12-08 10:00:00",
+    }
+    params.update(override)
+    return params
+
+
+@pytest.mark.parametrize("missing", ["out_biz_no", "out_trade_no"])
+async def test_refund_notification_without_keys_is_ignored(monkeypatch, missing):
+    """付款通知（没有 out_biz_no）或缺订单号的通知不走退款分支。"""
+    fake = _FakeDb()
+    monkeypatch.setattr(refunds, "db", fake)
+    assert await refunds.apply_refund_notification(_notify(**{missing: ""})) == {
+        "status": "ignored"
+    }
+    assert fake.executes == []
+
+
+async def test_merchant_platform_refund_is_adopted(monkeypatch, settled):
+    """商家平台直接退的款：补建退款单再回收，而不是当未知单号丢掉。"""
+    fake = _FakeDb([{"amount_fen": 3900, "paid_amount_fen": 3900}])
+    monkeypatch.setattr(refunds, "db", fake)
+
+    result = await refunds.apply_refund_notification(_notify())
+
+    # 先作废我方从未受理的 pending 单（否则撞"一单一张进行中退款"的唯一索引）。
+    (superseded,) = fake.executed("superseded_by_platform_refund")
+    assert superseded == ("AL1", "AR1")
+    (inserted,) = fake.executed("INSERT INTO alipay_refunds")
+    assert inserted[0] == "AR1" and inserted[1] == 3900 and inserted[2] == "AL1"
+    assert settled == ["AR1"]
+    assert result == {"status": "success", "replay": False}
+
+
+async def test_refund_notification_for_unknown_order_is_reported(monkeypatch, settled):
+    fake = _FakeDb([])  # 订单查不到
+    monkeypatch.setattr(refunds, "db", fake)
+    assert await refunds.apply_refund_notification(_notify()) == {"status": "unknown_order"}
+    assert fake.executed("INSERT INTO alipay_refunds") == [] and settled == []
+
+
+async def test_partial_refund_is_not_adopted(monkeypatch, settled):
+    """部分退款不符合全额退规则：只留审计，不补建、不回收权益。"""
+    fake = _FakeDb([{"amount_fen": 3900, "paid_amount_fen": 3900}])
+    monkeypatch.setattr(refunds, "db", fake)
+    result = await refunds.apply_refund_notification(
+        _notify(trade_status="TRADE_SUCCESS", refund_fee="10.00")
+    )
+    assert result == {"status": "partial_refund_unhandled"}
+    assert fake.executed("INSERT INTO alipay_refunds") == [] and settled == []
+
+
 # ── settle_refund_success ─────────────────────────────────────
 
 

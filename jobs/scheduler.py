@@ -485,6 +485,16 @@ def register_scheduler_jobs(scheduler):
         replace_existing=True,
         max_instances=1,
     )
+    # 官方对账单 T+1 生成（微信 8~10 点、支付宝 9 点前）：上午核一次，下午补核没出的。
+    scheduler.add_job(
+        _run_payment_bill_reconcile,
+        "cron",
+        hour="10,15",
+        minute=30,
+        id="payment_bill_reconcile",
+        replace_existing=True,
+        max_instances=1,
+    )
     scheduler.add_job(
         _run_expire_consumable_batches,
         "cron",
@@ -1444,6 +1454,61 @@ async def _run_wechat_pay_reconcile():
     await _run_distributed_job("wechat_pay_reconcile", 280, _body)
 
 
+def _alipay_query_configured(settings) -> bool:
+    """查单 / 下账单需要的 appid 与两把密钥都配着（与下单开关 ALIPAY_ENABLED 无关）。"""
+    return all(
+        value.strip()
+        for value in (
+            settings.alipay_app_id,
+            settings.alipay_private_key_path,
+            settings.alipay_public_key_path,
+        )
+    )
+
+
+async def _run_payment_bill_reconcile():
+    """下载微信 / 支付宝官方对账单与我方订单、退款单核对，差异落库供后台处理。
+
+    只核对、不改账。渠道没配齐（查不了账单）就跳过该渠道。
+    """
+    from app.config import settings
+    from app.services.payments import bills
+
+    channels = []
+    if settings.wechatpay_enabled:
+        channels.append("wechat_pay")
+    if _alipay_query_configured(settings):
+        channels.append("alipay")
+    if not channels:
+        return
+
+    async def _body():
+        for channel in channels:
+            counts = await bills.reconcile_recent(channel)
+            if counts["failed"]:
+                _job_failed(
+                    f"Payment bill reconcile {channel}",
+                    RuntimeError(f"{counts['failed']} bill day(s) failed to download or parse"),
+                )
+            logger.info(
+                "[CRON] payment_bill_reconcile %s: checked=%s diffs=%s pending=%s failed=%s",
+                channel,
+                counts["checked"],
+                counts["diffs"],
+                counts["pending"],
+                counts["failed"],
+                extra={
+                    "event": EVT_SCHEDULER_JOB,
+                    "task_name": "payment_bill_reconcile",
+                    "phase": "ok",
+                    "channel": channel,
+                    **counts,
+                },
+            )
+
+    await _run_distributed_job("payment_bill_reconcile", 600, _body)
+
+
 async def _run_alipay_reconcile():
     """支付宝兜底: 主动查单结算丢失通知 + 关掉超时未付订单 + 重放失败通知.
 
@@ -1453,12 +1518,7 @@ async def _run_alipay_reconcile():
     """
     from app.config import settings
 
-    query_config = (
-        settings.alipay_app_id,
-        settings.alipay_private_key_path,
-        settings.alipay_public_key_path,
-    )
-    if not all(value.strip() for value in query_config):
+    if not _alipay_query_configured(settings):
         return
 
     from app.services.payments.alipay.reconcile import (

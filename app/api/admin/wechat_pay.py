@@ -4,12 +4,14 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
+from app.api.admin import payment_audit
 from app.api.jwt_auth import require_admin_jwt
 from app.models.wechat_pay import (
     AdminWechatPayOrderList,
     AdminWechatPayRefundRequest,
     AdminWechatPayRefundResponse,
 )
+from app.services.payments import audit
 from app.services.payments.wechat import admin as wechat_pay_admin
 from app.services.payments.wechat.errors import (
     WechatPayConfigError,
@@ -25,6 +27,7 @@ router = APIRouter(
     tags=["admin", "wechat-pay"],
     dependencies=[Depends(require_admin_jwt)],
 )
+payment_audit.register(router, channel=audit.WECHAT, bill_channel="wechat_pay")
 
 
 @router.get("/orders", response_model=AdminWechatPayOrderList)

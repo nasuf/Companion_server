@@ -723,7 +723,7 @@ async def list_ledger(
             limit,
             offset,
         )
-    return [_ledger_row(row) for row in rows]
+    return [ledger_row(row) for row in rows]
 
 
 async def _record_ledger(
@@ -754,7 +754,7 @@ async def _record_ledger(
     )
 
 
-def _ledger_row(row: Any) -> dict[str, Any]:
+def ledger_row(row: Any) -> dict[str, Any]:
     created_at = _field(row, "created_at")
     currency = str(_field(row, "currency", ""))
     delta = int(_field(row, "delta", 0) or 0)

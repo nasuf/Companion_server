@@ -86,6 +86,7 @@ _SAFE_FIELDS = frozenset(
         "receipt_amount",
         "buyer_pay_amount",
         "refund_fee",
+        "out_biz_no",
         "gmt_create",
         "gmt_payment",
         "gmt_refund",

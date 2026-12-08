@@ -733,3 +733,262 @@ async def test_failed_order_refund_returns_money_only(world: World):
         "SELECT COUNT(*)::int AS n FROM wallet_ledger WHERE user_id = $1", user
     )
     assert ledger["n"] == 0
+
+
+async def test_merchant_platform_refund_notification_revokes_membership(world: World):
+    """运营在支付宝商家平台直接退款：退款通知到达后补建退款单并收回 VIP。"""
+    user = await world.make_user()
+    out_trade_no = await world.paid_order(user, "ali.vip.month")
+    # 我方先有一张结果不确定、支付宝从没受理的 pending 单（后台退款超时留下的）。
+    await world.db.execute_raw(
+        "INSERT INTO alipay_refunds (out_request_no, out_trade_no, user_id, amount_fen, status)"
+        " VALUES ('AROURS1', $1, $2, 3900, 'pending')", out_trade_no, user,
+    )
+    world.alipay.trades[out_trade_no]["trade_status"] = "TRADE_CLOSED"
+    notice = world.alipay.notification(
+        out_trade_no, out_biz_no="HZRF001", refund_fee="39.00",
+        gmt_refund="2026-12-08 10:34:44.340",
+    )
+    assert (await world.notify(notice)).text == "success"
+    state = (await world.status(user, out_trade_no)).json()
+    assert state["status"] == "refunded" and not state["vip_is_active"]
+    rows = await world.db.query_raw(
+        "SELECT out_request_no, status, reason, fail_reason FROM alipay_refunds"
+        " WHERE out_trade_no = $1 ORDER BY out_request_no", out_trade_no,
+    )
+    assert rows == [
+        {"out_request_no": "AROURS1", "status": "failed", "reason": None,
+         "fail_reason": "superseded_by_platform_refund"},
+        {"out_request_no": "HZRF001", "status": "success", "reason": "merchant_platform",
+         "fail_reason": None},
+    ]
+    # 支付宝重推（新 notify_id）：幂等，不再扣第二次。
+    again = world.alipay.notification(out_trade_no, out_biz_no="HZRF001", refund_fee="39.00")
+    assert (await world.notify(again)).text == "success"
+    assert world.alipay.refunds == {}, "全程没有调用退款接口"
+
+
+async def test_admin_order_detail_and_exception_summary(world: World):
+    """后台能看到一笔钱的完整经过，以及需要人工处理的异常。"""
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    headers = world.auth(admin, "admin")
+    refunded = await world.paid_order(user, "ali.ticket.80")
+    assert (await world.refund(admin, refunded)).json()["status"] == "success"
+
+    resp = await world.http.get(f"/admin-api/alipay/orders/{refunded}", headers=headers)
+    assert resp.status_code == 200, resp.text
+    detail = resp.json()
+    assert detail["order"]["status"] == "refunded" and detail["username"].startswith("alipay-e2e-")
+    assert [n["kind"] for n in detail["notifications"]] == ["TRADE_SUCCESS"]
+    assert detail["notifications"][0]["processed_at"]
+    assert "buyer_logon_id" not in detail["notifications"][0]["payload"]
+    (refund,) = detail["refunds"]
+    assert refund["status"] == "success" and refund["actor_id"] == admin
+    # 发放 +80 与退款扣回 -80 两条流水都挂在这笔订单下。
+    assert [(e["source"], e["delta"]) for e in detail["ledger"]] == [
+        ("alipay", 80), ("alipay_refund", -80)
+    ]
+    missing = await world.http.get("/admin-api/alipay/orders/AL404", headers=headers)
+    assert missing.status_code == 404
+    forbidden = await world.http.get(f"/admin-api/alipay/orders/{refunded}", headers=world.auth(user))
+    assert forbidden.status_code == 403
+
+    # 部分退款通知：不自动收回，落进"退款通知没有对应退款单"。
+    partial = await world.paid_order(user, "ali.vip.month")
+    notice = world.alipay.notification(partial, out_biz_no="HZPART1", refund_fee="10.00")
+    assert (await world.notify(notice)).text == "success"
+    # 下单后体验资格被用掉再付款：钱收了没发货，落进 paid_not_granted。
+    other = await world.make_user()
+    trial = await world.order(other, "ali.vip.trial")
+    await world.db.execute_raw(
+        "UPDATE user_wallets SET vip_trial_used = TRUE WHERE user_id = $1", other
+    )
+    world.alipay.open_cashier(trial["order_string"])
+    world.alipay.pay(trial["out_trade_no"])
+    assert (await world.notify(world.alipay.notification(trial["out_trade_no"]))).text == "success"
+    # 卡住的退款单：建单超过 30 分钟仍 pending。
+    await world.db.execute_raw(
+        "INSERT INTO alipay_refunds (out_request_no, out_trade_no, user_id, amount_fen, status,"
+        " created_at) VALUES ('ARSTUCK1', $1, $2, 3900, 'pending',"
+        " CURRENT_TIMESTAMP - make_interval(mins => 31))", partial, user,
+    )
+
+    resp = await world.http.get("/admin-api/alipay/exceptions", headers=headers)
+    assert resp.status_code == 200, resp.text
+    groups = {g["kind"]: g for g in resp.json()["groups"]}
+    assert set(groups) == {
+        "paid_not_granted", "notification_error", "orphan_notification",
+        "refund_stuck", "refund_failed", "refund_unmatched",
+    }
+    unmatched = [i for i in groups["refund_unmatched"]["items"] if i["out_trade_no"] == partial]
+    assert [i["detail"] for i in unmatched] == ["HZPART1"]
+    stuck = [i["ref"] for i in groups["refund_stuck"]["items"] if i["out_trade_no"] == partial]
+    assert stuck == ["ARSTUCK1"]
+    failed = [i for i in groups["paid_not_granted"]["items"]
+              if i["out_trade_no"] == trial["out_trade_no"]]
+    assert [(i["status"], i["detail"]) for i in failed] == [("failed", "trial_already_used")]
+    # 正常退掉的订单不出现在任何异常里。
+    assert all(i["out_trade_no"] != refunded for g in groups.values() for i in g["items"])
+
+
+async def test_official_bill_reconcile_records_diffs_without_touching_orders(world: World, monkeypatch):
+    """官方对账单核对：账单与我方订单 / 退款单逐笔比对，差异落库供后台处理，不改账。"""
+    from app.services.payments import bills
+    from app.services.payments.alipay import bills as alipay_bills
+    from app.services.payments.bills import BillEntry
+
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    headers = world.auth(admin, "admin")
+    # 挑一个远离"今天"的账单日，别的用例当天的订单不会混进来。
+    bill_date = datetime.now(CST).date() - timedelta(days=60)
+    start, _ = bills._utc_window(bill_date)
+    matched = await world.paid_order(user, "ali.ticket.80")
+    mismatched = await world.paid_order(user, "ali.vip.month")
+    refunded = await world.paid_order(user, "ali.ticket.10")
+    missing = await world.paid_order(user, "ali.ticket.10")
+    unpaid = (await world.order(user, "ali.ticket.80"))["out_trade_no"]
+    refund = await world.refund(admin, refunded)
+    assert refund.json()["status"] == "success", refund.text
+    out_request_no = refund.json()["out_request_no"]
+    paid = [matched, mismatched, refunded, missing]
+    await world.db.execute_raw(
+        "UPDATE alipay_orders SET success_time = $2::timestamp WHERE out_trade_no = ANY($1::text[])",
+        paid, start + timedelta(hours=2),
+    )
+    await world.db.execute_raw(
+        "UPDATE alipay_refunds SET success_time = $2::timestamp WHERE out_request_no = $1",
+        out_request_no, start + timedelta(hours=3),
+    )
+    before = await world.db.query_raw(
+        "SELECT out_trade_no, status, refunded_fen FROM alipay_orders"
+        " WHERE out_trade_no = ANY($1::text[]) ORDER BY out_trade_no", paid + [unpaid],
+    )
+
+    bill: dict[str, Any] = {"entries": None}
+
+    async def fake_fetch(day):
+        if day != bill_date:
+            return None
+        if isinstance(bill["entries"], Exception):
+            raise bill["entries"]
+        return bill["entries"]
+
+    monkeypatch.setattr(alipay_bills, "fetch_trade_bill", fake_fetch)
+    days = [bill_date - timedelta(days=offset) for offset in range(3)]
+    cleanup = "DELETE FROM {} WHERE channel = 'alipay' AND bill_date = ANY($1::date[])"
+    for table in ("payment_bill_diffs", "payment_bill_runs"):
+        await world.db.execute_raw(cleanup.format(table), [d.isoformat() for d in days])
+
+    async def reconcile(expect: int = 200) -> dict[str, Any]:
+        resp = await world.http.post(
+            f"/admin-api/alipay/bills/{bill_date.isoformat()}/reconcile", headers=headers
+        )
+        assert resp.status_code == expect, resp.text
+        return resp.json()
+
+    async def listing(**params) -> dict[str, Any]:
+        resp = await world.http.get("/admin-api/alipay/bills", params=params, headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        return {
+            "run": next(r for r in body["runs"] if r["bill_date"] == bill_date.isoformat()),
+            "diffs": {(d["kind"], d["ref"]): d for d in body["diffs"]
+                      if d["bill_date"] == bill_date.isoformat()},
+        }
+
+    try:
+        # 账单下载失败：记一条 failed 带原因，后台 502。
+        bill["entries"] = RuntimeError("network down")
+        assert (await reconcile(502))["detail"] == "bill_download_failed:RuntimeError"
+        assert (await listing())["run"]["status"] == "failed"
+        # 账单格式不对：整份不核。
+        bill["entries"] = bills.BillFormatError("账单缺少列: 订单金额")
+        assert (await reconcile(502))["detail"].startswith("bill_format_error:")
+
+        # 支付宝说没账单、我方当天却有成交：先当"还没生成"重试两次，之后按空账单核对。
+        bill["entries"] = None
+        assert await reconcile() == {"status": "pending", "diff_count": 0}
+        assert await reconcile() == {"status": "pending", "diff_count": 0}
+        empty = await reconcile()
+        assert empty["status"] == "ok" and empty["diff_count"] == 5
+        kinds = {key[0] for key in (await listing())["diffs"]}
+        assert kinds == {"missing_in_bill", "refund_missing_in_bill"}
+
+        bill["entries"] = [
+            BillEntry("payment", matched, "T1", None, 800, fee_fen=5),
+            BillEntry("payment", matched, "T1", None, 800, fee_fen=5),
+            BillEntry("payment", mismatched, "T2", None, 3800, fee_fen=23),
+            BillEntry("payment", refunded, "T3", None, 100, fee_fen=1),
+            BillEntry("payment", unpaid, "T4", None, 800),
+            BillEntry("payment", "ALGHOST1", "T5", None, 500),
+            BillEntry("refund", refunded, "T3", out_request_no, 100, fee_fen=1),
+            BillEntry("refund", mismatched, "T2", "HZPART9", 1000),
+        ]
+        result = await reconcile()
+        assert result == {"status": "ok", "diff_count": 6}
+        state = await listing()
+        assert set(state["diffs"]) == {
+            ("duplicate_in_bill", f"payment:{matched}"),
+            ("amount_mismatch", mismatched),
+            ("not_recorded", unpaid),
+            ("unknown_order", "ALGHOST1"),
+            ("missing_in_bill", missing),
+            ("unknown_refund", "HZPART9"),
+        }, "上一轮按空账单核出的差异必须被整批替换"
+        diff = state["diffs"][("amount_mismatch", mismatched)]
+        assert (diff["bill_amount_fen"], diff["our_amount_fen"], diff["our_status"]) == (
+            3800, 3900, "granted"
+        )
+        assert state["diffs"][("not_recorded", unpaid)]["our_status"] == "created"
+        assert state["diffs"][("unknown_order", "ALGHOST1")]["detail"] == "T5"
+        run = state["run"]
+        # 汇总按账单原样统计（重复行也算），与渠道后台的数字一致。
+        assert (run["payment_count"], run["payment_fen"]) == (6, 6800)
+        assert (run["refund_count"], run["refund_fen"], run["fee_fen"]) == (2, 1100, 33)
+        assert run["attempts"] == 2 and run["error"] is None  # 连续两次 ok
+
+        # 标记已处理：普通用户不行；处理过的差异重核后保留，未处理的按新账单替换。
+        forbidden = await world.http.post(
+            f"/admin-api/alipay/bills/diffs/{diff['id']}/resolve", json={},
+            headers=world.auth(user),
+        )
+        assert forbidden.status_code == 403
+        resolved = await world.http.post(
+            f"/admin-api/alipay/bills/diffs/{diff['id']}/resolve",
+            json={"note": "已在商家平台核实"}, headers=headers,
+        )
+        assert resolved.status_code == 204, resolved.text
+        again = await world.http.post(
+            f"/admin-api/alipay/bills/diffs/{diff['id']}/resolve", json={}, headers=headers
+        )
+        assert again.status_code == 404
+        bill["entries"] = [e for e in bill["entries"] if e.out_trade_no != "ALGHOST1"]
+        assert (await reconcile())["diff_count"] == 5
+        open_diffs = (await listing())["diffs"]
+        assert ("unknown_order", "ALGHOST1") not in open_diffs
+        assert ("amount_mismatch", mismatched) not in open_diffs
+        kept = (await listing(include_resolved="true"))["diffs"][("amount_mismatch", mismatched)]
+        assert kept["id"] == diff["id"] and kept["resolved_by"] == admin
+        assert kept["resolution_note"] == "已在商家平台核实" and kept["resolved_at"]
+
+        # cron：已核成的那天跳过，前两天支付宝没账单、我方也没成交 → no_bill。
+        counts = await bills.reconcile_recent("alipay", today=bill_date + timedelta(days=1))
+        assert counts == {"checked": 2, "diffs": 0, "pending": 0, "failed": 0}
+        runs = {r["bill_date"]: r["status"] for r in
+                (await world.http.get("/admin-api/alipay/bills", headers=headers)).json()["runs"]}
+        assert [runs[d.isoformat()] for d in days] == ["ok", "no_bill", "no_bill"]
+
+        # 只核对、不改账。
+        after = await world.db.query_raw(
+            "SELECT out_trade_no, status, refunded_fen FROM alipay_orders"
+            " WHERE out_trade_no = ANY($1::text[]) ORDER BY out_trade_no", paid + [unpaid],
+        )
+        assert after == before
+        assert (await world.http.post(
+            "/admin-api/alipay/bills/2000-01-01/reconcile", headers=headers
+        )).status_code == 422
+    finally:
+        for table in ("payment_bill_diffs", "payment_bill_runs"):
+            await world.db.execute_raw(cleanup.format(table), [d.isoformat() for d in days])

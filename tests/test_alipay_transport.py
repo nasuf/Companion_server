@@ -299,6 +299,13 @@ def test_gateway_url_follows_sandbox_switch(monkeypatch):
     assert transport.gateway_url() == settings.alipay_gateway.strip()
 
 
+def test_parse_time_truncates_refund_milliseconds():
+    """退款通知的 gmt_refund 带毫秒。"""
+    assert transport.parse_time("2026-12-04 08:00:00.340") == transport.parse_time(
+        "2026-12-04 08:00:00"
+    )
+
+
 @pytest.mark.parametrize("value", [None, "", "  ", "2026/12/04 08:00", 123])
 def test_parse_time_returns_none_for_bad_input(value):
     assert transport.parse_time(value) is None

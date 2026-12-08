@@ -531,6 +531,22 @@ async def test_app_wechat_account_buys_in_service_account_and_refunds(world: Wor
     item = items[vip["out_trade_no"]]
     assert item["notification_count"] >= 2 and item["last_notification_error"] is None
     assert item["created_at"] and item["success_time"] and item["last_notification_at"]
+    assert item["refund_status"] == "success" and item["refund_fail_reason"] is None
+
+    # 订单详情：支付 + 退款两条回调、一张退款单、发放与扣回两条钞票流水。
+    detail = await world.http.get(
+        f"/admin-api/wechat-pay/orders/{tickets['out_trade_no']}",
+        headers=world.auth(admin, "admin"),
+    )
+    assert detail.status_code == 200, detail.text
+    detail = detail.json()
+    assert "openid" not in detail["order"] and detail["order"]["status"] == "refunded"
+    assert [n["kind"] for n in detail["notifications"]] == ["TRANSACTION.SUCCESS", "REFUND.SUCCESS"]
+    (refund_row,) = detail["refunds"]
+    assert refund_row["status"] == "success" and refund_row["provider_refund_no"]
+    assert [(e["source"], e["delta"]) for e in detail["ledger"]] == [
+        ("wechat_pay", 80), ("wechat_pay_refund", -80)
+    ]
     forbidden = await world.http.get("/admin-api/wechat-pay/orders", headers=world.auth(app_user))
     assert forbidden.status_code == 403
 
@@ -787,6 +803,13 @@ async def test_platform_refund_while_our_refund_submit_was_lost(world: World):
     )
     assert superseded["status"] == "closed"
 
+    # 被商家平台退款顶替的那张不算异常：这笔钱已经退掉了。
+    resp = await world.http.get("/admin-api/wechat-pay/exceptions", headers=world.auth(admin, "admin"))
+    assert resp.status_code == 200, resp.text
+    flagged = [i for g in resp.json()["groups"] for i in g["items"]
+               if i["out_trade_no"] == order["out_trade_no"]]
+    assert flagged == []
+
 
 async def test_wechat_switch_is_independent_of_apple_switch(world: World):
     """微信开关关掉：H5 不能下单；Apple 开关打开也救不回来。反过来见夹具（只开微信）。"""
@@ -826,3 +849,107 @@ async def test_catalog_shows_closed_when_switch_unreadable(world: World, monkeyp
     )
     assert resp.status_code == 503
     assert world.wechat.orders == {}
+
+
+async def test_official_bill_reconcile_matches_and_tolerates_cross_midnight_refund(world: World, monkeypatch):
+    """微信账单核对：同日收款与退款逐笔对上；申请与成功跨零点的退款不报"账单里没有"。"""
+    from app.services.payments import bills
+    from app.services.payments.bills import BillEntry
+    from app.services.payments.wechat import bills as wechat_bills
+
+    user = await world.wechat_login("/auth/wechat/h5", "oa:bill")
+    admin = await world.make_user(role="admin")
+    headers = world.auth(admin, "admin")
+    bill_date = datetime.now(CST).date() - timedelta(days=61)
+    start, end = bills._utc_window(bill_date)
+    paid: list[str] = []
+    refund_nos: list[str] = []
+    for _ in range(3):
+        order = await world.order(user, "wx.ticket.10")
+        world.wechat.pay(order["out_trade_no"])
+        assert (await world.notify(*world.wechat.payment_callback(order["out_trade_no"]))).status_code == 200
+        paid.append(order["out_trade_no"])
+    for out_trade_no in paid[1:]:
+        resp = await world.http.post(
+            "/admin-api/wechat-pay/refunds", json={"out_trade_no": out_trade_no}, headers=headers
+        )
+        assert resp.status_code == 200, resp.text
+        refund_nos.append(resp.json()["out_refund_no"])
+        assert (await world.notify(*world.wechat.refund_callback(refund_nos[-1]))).status_code == 200
+    await world.db.execute_raw(
+        "UPDATE wechat_pay_orders SET success_time = $2::timestamp WHERE out_trade_no = ANY($1::text[])",
+        paid, start + timedelta(hours=1),
+    )
+    # 第一笔退款当天申请当天成功；第二笔当天 23:59 申请、次日成功（跨零点）。
+    same_day, cross = refund_nos
+    await world.db.execute_raw(
+        "UPDATE wechat_pay_refunds SET created_at = $2::timestamp, success_time = $3::timestamp"
+        " WHERE out_refund_no = $1", same_day, start + timedelta(hours=2), start + timedelta(hours=2),
+    )
+    await world.db.execute_raw(
+        "UPDATE wechat_pay_refunds SET created_at = $2::timestamp, success_time = $3::timestamp"
+        " WHERE out_refund_no = $1", cross, end - timedelta(minutes=1), end + timedelta(minutes=1),
+    )
+
+    bill: dict[str, Any] = {"entries": [
+        BillEntry("payment", no, f"42{no}", None, 100, fee_fen=1) for no in paid
+    ] + [BillEntry("refund", paid[1], "50R1", same_day, 100)]}
+
+    async def fake_fetch(day):
+        if isinstance(bill["entries"], Exception):
+            raise bill["entries"]
+        return bill["entries"]
+
+    monkeypatch.setattr(wechat_bills, "fetch_trade_bill", fake_fetch)
+    day = bill_date.isoformat()
+    cleanup = "DELETE FROM {} WHERE channel = 'wechat_pay' AND bill_date = $1::date"
+    try:
+        resp = await world.http.post(f"/admin-api/wechat-pay/bills/{day}/reconcile", headers=headers)
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"status": "ok", "diff_count": 0}
+        body = (await world.http.get("/admin-api/wechat-pay/bills", headers=headers)).json()
+        run = next(r for r in body["runs"] if r["bill_date"] == day)
+        assert (run["payment_count"], run["payment_fen"], run["refund_count"], run["fee_fen"]) == (
+            3, 300, 1, 3
+        )
+        assert not [d for d in body["diffs"] if d["bill_date"] == day]
+
+        # 账单里的退款金额对不上 / 我方退款单没成功：都记差异。
+        await world.db.execute_raw(
+            "UPDATE wechat_pay_refunds SET status = 'pending' WHERE out_refund_no = $1", cross
+        )
+        bill["entries"] = bill["entries"][:3] + [
+            BillEntry("refund", paid[1], "50R1", same_day, 90),
+            BillEntry("refund", paid[2], "50R2", cross, 100),
+        ]
+        resp = await world.http.post(f"/admin-api/wechat-pay/bills/{day}/reconcile", headers=headers)
+        assert resp.json() == {"status": "ok", "diff_count": 2}
+        diffs = {d["kind"]: d for d in (await world.http.get(
+            "/admin-api/wechat-pay/bills", headers=headers)).json()["diffs"] if d["bill_date"] == day}
+        assert set(diffs) == {"refund_amount_mismatch", "refund_not_recorded"}
+        assert diffs["refund_not_recorded"]["our_status"] == "pending"
+        resolve = f"/admin-api/wechat-pay/bills/diffs/{diffs['refund_not_recorded']['id']}/resolve"
+        assert (await world.http.post(resolve, json={}, headers=headers)).status_code == 204
+        assert (await world.http.post(resolve, json={}, headers=headers)).status_code == 404
+        assert (await world.http.post(
+            resolve, json={"note": "x", "amount": 1}, headers=headers)).status_code == 422
+
+        # 账单还在生成 → pending；格式不对 / 下载失败 → 502 并记 failed。
+        bill["entries"] = bills.BillNotReady()
+        resp = await world.http.post(f"/admin-api/wechat-pay/bills/{day}/reconcile", headers=headers)
+        assert resp.json() == {"status": "pending", "diff_count": 0}
+        for error, detail in ((bills.BillFormatError("列数不符"), "bill_format_error:列数不符"),
+                              (RuntimeError("boom"), "bill_download_failed:RuntimeError")):
+            bill["entries"] = error
+            resp = await world.http.post(
+                f"/admin-api/wechat-pay/bills/{day}/reconcile", headers=headers
+            )
+            assert resp.status_code == 502 and resp.json()["detail"] == detail
+        today = datetime.now(CST).date().isoformat()
+        assert (await world.http.post(
+            f"/admin-api/wechat-pay/bills/{today}/reconcile", headers=headers)).status_code == 422
+        missing = await world.http.get("/admin-api/wechat-pay/orders/WX404", headers=headers)
+        assert missing.status_code == 404
+    finally:
+        for table in ("payment_bill_diffs", "payment_bill_runs"):
+            await world.db.execute_raw(cleanup.format(table), day)

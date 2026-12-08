@@ -211,6 +211,34 @@ def decrypt_resource(resource: dict[str, Any]) -> dict[str, Any]:
     return decoded
 
 
+async def _send(method: str, url_path: str, payload: str = "") -> httpx.Response:
+    """签名并发出请求；连接失败与 4xx/5xx 统一映射成 WechatPayUpstreamError。"""
+    headers = {
+        "Authorization": build_authorization(method=method, url_path=url_path, body=payload),
+        "Accept": "application/json",
+        "User-Agent": "companion-server/wechatpay",
+    }
+    if payload:
+        headers["Content-Type"] = "application/json"
+    timeout = httpx.Timeout(settings.wechatpay_timeout_s, connect=3.0)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+            response = await client.request(
+                method, f"{API_BASE}{url_path}", headers=headers, content=payload or None
+            )
+    except httpx.HTTPError as exc:
+        raise WechatPayUpstreamError(f"微信支付请求失败: {type(exc).__name__}") from exc
+    if response.status_code >= 400:
+        code, message = _upstream_error(response.text or "")
+        raise WechatPayUpstreamError(
+            f"微信支付返回 {response.status_code}: {code or 'unknown'}",
+            status_code=response.status_code,
+            code=code,
+            message=message,
+        )
+    return response
+
+
 async def request(
     method: str,
     url_path: str,
@@ -228,32 +256,8 @@ async def request(
     payload = (
         json.dumps(body, ensure_ascii=False, separators=(",", ":")) if body is not None else ""
     )
-    authorization = build_authorization(method=method, url_path=url_path, body=payload)
-    headers = {
-        "Authorization": authorization,
-        "Accept": "application/json",
-        "User-Agent": "companion-server/wechatpay",
-    }
-    if payload:
-        headers["Content-Type"] = "application/json"
-    timeout = httpx.Timeout(settings.wechatpay_timeout_s, connect=3.0)
-    try:
-        async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
-            response = await client.request(
-                method, f"{API_BASE}{url_path}", headers=headers, content=payload or None
-            )
-    except httpx.HTTPError as exc:
-        raise WechatPayUpstreamError(f"微信支付请求失败: {type(exc).__name__}") from exc
-
+    response = await _send(method, url_path, payload)
     text = response.text or ""
-    if response.status_code >= 400:
-        code, message = _upstream_error(text)
-        raise WechatPayUpstreamError(
-            f"微信支付返回 {response.status_code}: {code or 'unknown'}",
-            status_code=response.status_code,
-            code=code,
-            message=message,
-        )
     if verify_response:
         _verify_response_signature(response, text)
     if response.status_code == 204 or not text.strip():
@@ -316,3 +320,17 @@ def jsapi_pay_params(prepay_id: str) -> dict[str, str]:
 def notify_path() -> str:
     """回调地址的 path，用于自检配置是否指向本服务的回调路由。"""
     return urlparse(settings.wechatpay_notify_url.strip()).path or "/"
+
+
+async def download(download_url: str) -> bytes:
+    """下载账单文件：对 download_url 做 APIv3 签名后 GET，返回原始字节。
+
+    账单文件应答不带微信签名（完整性靠申请账单时给的哈希校验，由调用方做）。
+    只允许下载微信支付域名下的地址，避免把带签名的 Authorization 发给别处。
+    """
+    parsed = urlparse(download_url.strip())
+    if parsed.scheme != "https" or parsed.netloc != urlparse(API_BASE).netloc:
+        raise WechatPayUpstreamError("账单下载地址不是微信支付域名")
+    url_path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    response = await _send("GET", url_path)
+    return response.content

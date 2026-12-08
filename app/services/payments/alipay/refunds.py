@@ -6,13 +6,16 @@ granted 后重算 vip_until 收回。
 
 与微信的差别在上游语义（字段释义见官方 alipay-sdk-java-all 的
 AlipayTradeRefundModel / AlipayTradeRefundResponse / AlipayTradeFastpayRefundQueryResponse）：
-* 退款是**同步**接口，没有退款回调。``code=10000`` 且 ``fund_change=Y`` 表示本次
+* 退款是**同步**接口，以应答为准。``code=10000`` 且 ``fund_change=Y`` 表示本次
   请求退了钱；``fund_change=N`` 可能是这个请求号之前已经退过，也可能还在处理，
   要用 alipay.trade.fastpay.refund.query 确认（``refund_status=REFUND_SUCCESS``）。
 * 幂等靠 ``out_request_no``：支付宝保证同一请求号只退一次，重试**必须**沿用原号。
   所以超时、5xx、应答验签失败这类"不确定"的结果一律保持 pending，由后台再次点击
   退款或 cron 用原号重提 / 查询；只有支付宝明确拒绝（余额不足、已过退款期等）才落
   failed，下次退款换新号。
+
+* 支付宝另会推带 ``out_biz_no`` 的退款通知：我方发起的按原请求号幂等回放；
+  在商家平台直接全额退的款补建退款单后同样回收（``apply_refund_notification``）。
 
 权益只在确认退款成功后回收：提前回收会出现"权益没了但钱也没退"。
 """
@@ -23,7 +26,7 @@ import json
 import logging
 import secrets
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Mapping
 
 from app.db import db
 from app.observability.events import EVT_PAYMENT_REFUND
@@ -44,6 +47,7 @@ STATUS_SUCCESS = "success"
 STATUS_FAILED = "failed"
 
 _REFUND_SUCCESS = "REFUND_SUCCESS"
+_TRADE_CLOSED = "TRADE_CLOSED"
 
 # 这些网关错误码说明支付宝明确没受理（参数、权限、业务规则）；20000 之类的系统
 # 错误与 ACQ.SYSTEM_ERROR 则是"可能受理了"，必须用原请求号重试。
@@ -51,6 +55,8 @@ _REJECTED_CODES = frozenset({"20001", "40001", "40002", "40004", "40006"})
 _UNCERTAIN_SUB_CODES = frozenset({"ACQ.SYSTEM_ERROR"})
 
 # 落库前的脱敏白名单：不存 buyer_logon_id / buyer_user_id 等付款人信息。
+# 既覆盖退款应答（refund_amount / fund_change…），也覆盖退款通知
+# （out_biz_no / gmt_refund / total_amount / trade_status / notify_id）。
 _SAFE_FIELDS = frozenset(
     {
         "code",
@@ -63,6 +69,11 @@ _SAFE_FIELDS = frozenset(
         "refund_amount",
         "refund_status",
         "gmt_refund_pay",
+        "out_biz_no",
+        "gmt_refund",
+        "total_amount",
+        "trade_status",
+        "notify_id",
     }
 )
 
@@ -301,6 +312,90 @@ async def reconcile_pending_refunds(*, limit: int = 50) -> dict[str, int]:
         except Exception:
             logger.exception("alipay refund touch failed refund=%s", out_request_no)
     return counts
+
+
+async def apply_refund_notification(params: Mapping[str, Any]) -> dict[str, Any]:
+    """处理带 ``out_biz_no`` 的 trade_status_sync（退款通知）。
+
+    ``out_biz_no`` 是这笔退款的请求号：后台发起的就是我方的 AR 单号，
+    ``settle_refund_success`` 幂等回放；在支付宝商家平台直接退的款我方没有这张
+    退款单，先按通知补建再回收权益（与微信 `_adopt_external_refund` 同一做法）。
+
+    只收回**全额**退款：``refund_fee`` 是这笔交易累计已退金额，全额退款后支付宝
+    还会把交易置 TRADE_CLOSED。部分退款不符合内测规则（一律全额退），整单收回
+    权益也不对，只留审计，由后台异常汇总人工处理。
+    """
+    out_trade_no = params.get("out_trade_no")
+    out_biz_no = params.get("out_biz_no")
+    if not isinstance(out_trade_no, str) or not out_trade_no:
+        return {"status": "ignored"}
+    if not isinstance(out_biz_no, str) or not out_biz_no:
+        return {"status": "ignored"}
+    refund_fen = transport.fen_from_yuan(params.get("refund_fee"))
+
+    async with db.tx() as tx:
+        rows = await tx.query_raw(
+            """
+            SELECT amount_fen, paid_amount_fen FROM alipay_orders
+            WHERE out_trade_no = $1
+            FOR UPDATE
+            """,
+            out_trade_no,
+        )
+        if not rows:
+            return {"status": "unknown_order"}
+        order = rows[0]
+        paid_fen = int(_field(order, "paid_amount_fen") or 0) or int(
+            _field(order, "amount_fen") or 0
+        )
+        full = params.get("trade_status") == _TRADE_CLOSED or (
+            refund_fen is not None and refund_fen >= paid_fen
+        )
+        if not full:
+            logger.warning(
+                "alipay partial refund not adopted order=%s",
+                out_trade_no,
+                extra={
+                    "event": EVT_PAYMENT_REFUND,
+                    "provider": catalog.PROVIDER_ALIPAY,
+                    "out_trade_no": out_trade_no,
+                    "out_request_no": out_biz_no,
+                },
+            )
+            return {"status": "partial_refund_unhandled"}
+        # 同一订单只允许一张进行中的退款单（部分唯一索引）。交易已被商家平台全额
+        # 退掉，我方那张 pending 不可能再退成功：先作废，否则补建会撞索引。
+        await tx.execute_raw(
+            """
+            UPDATE alipay_refunds
+            SET status = 'failed', fail_reason = 'superseded_by_platform_refund',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE out_trade_no = $1 AND out_request_no <> $2 AND status = 'pending'
+            """,
+            out_trade_no,
+            out_biz_no,
+        )
+        await tx.execute_raw(
+            """
+            INSERT INTO alipay_refunds (
+                out_request_no, out_trade_no, user_id, amount_fen, status, reason, actor_id
+            )
+            SELECT $1, o.out_trade_no, o.user_id, COALESCE($2::int, o.amount_fen),
+                   'pending', 'merchant_platform', NULL
+            FROM alipay_orders o
+            WHERE o.out_trade_no = $3
+            ON CONFLICT DO NOTHING
+            """,
+            out_biz_no,
+            refund_fen if refund_fen and refund_fen > 0 else None,
+            out_trade_no,
+        )
+
+    return await settle_refund_success(
+        out_request_no=out_biz_no,
+        success_time=transport.parse_time(params.get("gmt_refund")),
+        payload=dict(params),
+    )
 
 
 async def settle_refund_success(

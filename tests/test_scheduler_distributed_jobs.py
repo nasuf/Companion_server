@@ -172,3 +172,50 @@ async def test_alipay_reconcile_reports_only_when_still_failing(
 def test_alipay_reconcile_is_registered():
     jobs = {job.id: job for job in scheduler_mod.scheduler_job_definitions()}
     assert jobs['alipay_reconcile'].func is scheduler_mod._run_alipay_reconcile
+
+
+async def _passthrough_bill_job(name, ttl, fn, **kwargs):
+    assert name == 'payment_bill_reconcile'
+    await fn()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('wechat,alipay,expected', [
+    (False, False, []),
+    (True, False, ['wechat_pay']),
+    (False, True, ['alipay']),
+    (True, True, ['wechat_pay', 'alipay']),
+])
+async def test_payment_bill_reconcile_only_checks_configured_channels(
+        monkeypatch, wechat, alipay, expected):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, 'wechatpay_enabled', wechat)
+    monkeypatch.setattr(settings, 'alipay_app_id', '2021000000000000' if alipay else '')
+    monkeypatch.setattr(settings, 'alipay_private_key_path', '/keys/app_private.pem')
+    monkeypatch.setattr(settings, 'alipay_public_key_path', '/keys/alipay_public.pem')
+    counts = {'checked': 1, 'diffs': 0, 'pending': 0, 'failed': 0}
+    reconcile = AsyncMock(return_value=counts)
+    with patch.object(scheduler_mod, '_run_distributed_job', new=_passthrough_bill_job) as _, \
+         patch('app.services.payments.bills.reconcile_recent', new=reconcile):
+        await scheduler_mod._run_payment_bill_reconcile()
+    assert [call.args[0] for call in reconcile.await_args_list] == expected
+
+
+@pytest.mark.asyncio
+async def test_payment_bill_reconcile_reports_failed_days(monkeypatch):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, 'wechatpay_enabled', True)
+    monkeypatch.setattr(settings, 'alipay_app_id', '')
+    reconcile = AsyncMock(return_value={'checked': 0, 'diffs': 0, 'pending': 0, 'failed': 1})
+    with patch.object(scheduler_mod, '_run_distributed_job', new=_passthrough_bill_job), \
+         patch('app.services.payments.bills.reconcile_recent', new=reconcile), \
+         patch.object(scheduler_mod, '_job_failed') as failed:
+        await scheduler_mod._run_payment_bill_reconcile()
+    assert failed.called
+
+
+def test_payment_bill_reconcile_is_registered():
+    jobs = {job.id: job for job in scheduler_mod.scheduler_job_definitions()}
+    assert jobs['payment_bill_reconcile'].func is scheduler_mod._run_payment_bill_reconcile
