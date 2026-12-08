@@ -1465,27 +1465,33 @@ async def _run_alipay_reconcile():
         reconcile_pending_orders,
         retry_failed_notifications,
     )
+    from app.services.payments.alipay.refunds import reconcile_pending_refunds
 
     async def _body():
         counts = await reconcile_pending_orders(limit=100)
         retried_ok, retried_failed = await retry_failed_notifications(limit=50)
-        if counts["failed"] or retried_failed:
+        refund_counts = await reconcile_pending_refunds(limit=50)
+        if counts["failed"] or retried_failed or refund_counts["failed"]:
             _job_failed(
                 "Alipay reconcile",
                 RuntimeError(
-                    f"{counts['failed']} order(s) and {retried_failed} notification(s) "
-                    "still failing"
+                    f"{counts['failed']} order(s), {retried_failed} notification(s) and "
+                    f"{refund_counts['failed']} refund(s) still failing"
                 ),
             )
         logger.info(
             "[CRON] alipay_reconcile ok: settled=%s closed=%s pending=%s "
-            "failed=%s retried_ok=%s retried_failed=%s",
+            "failed=%s retried_ok=%s retried_failed=%s refunds_settled=%s "
+            "refunds_pending=%s refunds_failed=%s",
             counts["settled"],
             counts["closed"],
             counts["pending"],
             counts["failed"],
             retried_ok,
             retried_failed,
+            refund_counts["settled"],
+            refund_counts["pending"],
+            refund_counts["failed"],
             extra={
                 "event": EVT_SCHEDULER_JOB,
                 "task_name": "alipay_reconcile",
@@ -1493,6 +1499,9 @@ async def _run_alipay_reconcile():
                 **counts,
                 "retried_ok": retried_ok,
                 "retried_failed": retried_failed,
+                "refunds_settled": refund_counts["settled"],
+                "refunds_pending": refund_counts["pending"],
+                "refunds_failed": refund_counts["failed"],
             },
         )
 

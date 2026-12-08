@@ -133,8 +133,9 @@ async def _dispatch(params: Mapping[str, str], *, notify_id: str) -> dict[str, A
     out_trade_no = _str(params, "out_trade_no")
     trade_status = _str(params, "trade_status") or ""
     if out_trade_no is None or trade_status not in orders.PAID_TRADE_STATUSES:
-        # TRADE_CLOSED（含全额退款）等：落了审计就算处理完。退款在支付宝商家
-        # 平台操作，已发放的权益由后台人工处理，这里不自动回收。
+        # TRADE_CLOSED（含全额退款）等：落了审计就算处理完。后台发起的退款在
+        # `refunds` 模块里同步确认并回收权益；在支付宝商家平台直接退的款这里不
+        # 自动回收，已发放的权益由后台人工处理。
         return {"status": "ignored"}
     return await orders.settle_paid_order(
         out_trade_no=out_trade_no,

@@ -55,6 +55,10 @@ class FakeAlipay:
     # out_trade_no → 支付宝侧交易（用户打开收银台后才存在）
     trades: dict[str, dict[str, Any]] = field(default_factory=dict)
     calls: list[str] = field(default_factory=list)
+    # out_request_no → 退款请求（支付宝按请求号幂等，同号只退一次）
+    refunds: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 下一次退款：受理并退款，但应答在网络上丢了（我方只看到连接错误）。
+    lose_next_refund_response: bool = False
 
     def _response(self, method: str, payload: dict[str, Any]) -> httpx.Response:
         inner = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
@@ -81,6 +85,16 @@ class FakeAlipay:
             )
         if method == "alipay.trade.query":
             return self._response(method, {"code": "10000", "msg": "Success", **trade})
+        if method == "alipay.trade.refund":
+            return self._refund(method, biz, trade)
+        if method == "alipay.trade.fastpay.refund.query":
+            refund = self.refunds.get(biz["out_request_no"])
+            body = {"code": "10000", "msg": "Success", "out_trade_no": biz["out_trade_no"],
+                    "out_request_no": biz["out_request_no"]}
+            if refund is not None:
+                body.update(refund_status="REFUND_SUCCESS", refund_amount=refund["amount"],
+                            gmt_refund_pay=refund["gmt"])
+            return self._response(method, body)
         if method == "alipay.trade.close":
             if trade["trade_status"] != "WAIT_BUYER_PAY":
                 return self._response(
@@ -91,6 +105,35 @@ class FakeAlipay:
             return self._response(method, {"code": "10000", "msg": "Success",
                                            "out_trade_no": biz["out_trade_no"]})
         raise AssertionError(f"unexpected method {method}")
+
+    def _refund(self, method: str, biz: dict[str, Any], trade: dict[str, Any]) -> httpx.Response:
+        if trade["trade_status"] not in ("TRADE_SUCCESS", "TRADE_CLOSED"):
+            return self._response(method, {"code": "40004", "msg": "Business Failed",
+                                           "sub_code": "ACQ.TRADE_STATUS_ERROR", "sub_msg": "x"})
+        first = biz["out_request_no"] not in self.refunds
+        if first:
+            refunded = sum(r["fen"] for r in self.refunds.values()
+                           if r["out_trade_no"] == biz["out_trade_no"])
+            fen = int(biz["refund_amount"].replace(".", ""))
+            if refunded + fen > int(trade["total_amount"].replace(".", "")):
+                return self._response(method, {"code": "40004", "msg": "Business Failed",
+                                               "sub_code": "ACQ.REFUND_AMT_NOT_EQUAL_TOTAL",
+                                               "sub_msg": "退款金额超限"})
+            self.refunds[biz["out_request_no"]] = {
+                "out_trade_no": biz["out_trade_no"], "amount": biz["refund_amount"], "fen": fen,
+                "gmt": datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            trade["trade_status"] = "TRADE_CLOSED"  # 全额退款后交易关闭
+        if self.lose_next_refund_response:
+            self.lose_next_refund_response = False
+            raise httpx.ReadTimeout("refund response lost")
+        refund = self.refunds[biz["out_request_no"]]
+        return self._response(method, {
+            "code": "10000", "msg": "Success", "out_trade_no": biz["out_trade_no"],
+            "trade_no": trade.get("trade_no", ""), "buyer_logon_id": "138****0000",
+            "fund_change": "Y" if first else "N", "refund_fee": refund["amount"],
+            "gmt_refund_pay": refund["gmt"],
+        })
 
     # ── 用户在支付宝里打开收银台 / 付款 ────────────────────
     def open_cashier(self, order_string: str) -> dict[str, str]:
@@ -161,13 +204,13 @@ class World:
     alipay: FakeAlipay
     users: list[str]
 
-    def auth(self, user_id: str) -> dict[str, str]:
+    def auth(self, user_id: str, role: str = "user") -> dict[str, str]:
         from app.services.auth import create_jwt
 
-        return {"Authorization": f"Bearer {create_jwt(user_id, 'user')}"}
+        return {"Authorization": f"Bearer {create_jwt(user_id, role)}"}
 
-    async def make_user(self) -> str:
-        user = await self.db.user.create(data={"username": f"alipay-e2e-{uuid4().hex}", "role": "user"})
+    async def make_user(self, *, role: str = "user") -> str:
+        user = await self.db.user.create(data={"username": f"alipay-e2e-{uuid4().hex}", "role": role})
         self.users.append(user.id)
         return user.id
 
@@ -177,6 +220,21 @@ class World:
         )
         assert resp.status_code == expect, resp.text
         return resp.json()
+
+    async def paid_order(self, user_id: str, product_id: str) -> str:
+        """下单 → 付款 → 通知到账，返回 out_trade_no。"""
+        order = await self.order(user_id, product_id)
+        self.alipay.open_cashier(order["order_string"])
+        self.alipay.pay(order["out_trade_no"])
+        assert (await self.notify(self.alipay.notification(order["out_trade_no"]))).text == "success"
+        await self.settle_background()
+        return order["out_trade_no"]
+
+    async def refund(self, admin: str, out_trade_no: str) -> httpx.Response:
+        return await self.http.post(
+            "/admin-api/alipay/refunds", json={"out_trade_no": out_trade_no, "reason": "e2e"},
+            headers=self.auth(admin, "admin"),
+        )
 
     async def notify(self, params: dict[str, str]) -> httpx.Response:
         return await self.http.post("/pay/alipay/notifications", data=params)
@@ -216,6 +274,7 @@ async def world(monkeypatch, tmp_path):
 
     import app.db as app_db
     from app import redis_client
+    from app.api.admin import alipay as admin_route
     from app.api.public import alipay as pay_route
     from app.services.payments.alipay import transport
 
@@ -271,6 +330,7 @@ async def world(monkeypatch, tmp_path):
 
     app = FastAPI()
     app.include_router(pay_route.router)
+    app.include_router(admin_route.router)
     users: list[str] = []
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://e2e.test"
@@ -510,3 +570,166 @@ async def test_order_access_and_switches(world: World, monkeypatch):
 
     monkeypatch.setattr(settings, "alipay_enabled", False)
     await world.order(owner, "ali.ticket.10", expect=503)
+
+
+# ── 后台退款 ───────────────────────────────────────────────────
+
+
+async def test_admin_refunds_vip_once_and_revokes_membership(world: World):
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    out_trade_no = await world.paid_order(user, "ali.vip.month")
+    assert (await world.status(user, out_trade_no)).json()["vip_is_active"]
+
+    # 普通用户不能调后台退款。
+    forbidden = await world.http.post(
+        "/admin-api/alipay/refunds", json={"out_trade_no": out_trade_no}, headers=world.auth(user)
+    )
+    assert forbidden.status_code == 403
+
+    resp = await world.refund(admin, out_trade_no)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "success" and body["replay"] is False
+    state = (await world.status(user, out_trade_no)).json()
+    assert state["status"] == "refunded" and not state["vip_is_active"]
+
+    # 后台双击：回放同一张退款单，支付宝侧只有一笔退款。
+    again = await world.refund(admin, out_trade_no)
+    assert again.status_code == 409  # 订单已是 refunded
+    assert len(world.alipay.refunds) == 1
+    (refund,) = world.alipay.refunds.values()
+    assert refund["amount"] == "39.00"
+
+    row = await world.row(
+        "SELECT r.status, r.actor_id, r.raw_payload::text AS raw, o.refunded_fen "
+        "FROM alipay_refunds r JOIN alipay_orders o USING (out_trade_no) "
+        "WHERE r.out_trade_no = $1", out_trade_no,
+    )
+    assert row["status"] == "success" and row["actor_id"] == admin
+    assert row["refunded_fen"] == 3900
+    assert "138****0000" not in row["raw"], "付款人账号不能落库"
+
+    listing = await world.http.get(
+        "/admin-api/alipay/orders", params={"user_id": user}, headers=world.auth(admin, "admin")
+    )
+    assert listing.status_code == 200
+    (item,) = listing.json()["items"]
+    assert item["status"] == "refunded" and item["refund_status"] == "success"
+    assert item["notification_count"] == 1
+
+
+async def test_ticket_refund_takes_back_what_is_left(world: World):
+    from app.services import wallet
+
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    out_trade_no = await world.paid_order(user, "ali.ticket.80")
+    # 用户已经花掉一部分，只剩 30。
+    await world.db.execute_raw(
+        "UPDATE user_wallets SET ticket_balance = $2 WHERE user_id = $1",
+        user, wallet.ticket_subunits(30),
+    )
+    resp = await world.refund(admin, out_trade_no)
+    assert resp.status_code == 200 and resp.json()["status"] == "success"
+
+    balance = await world.row("SELECT ticket_balance FROM user_wallets WHERE user_id = $1", user)
+    assert int(balance["ticket_balance"]) == 0
+    ledger = await world.row(
+        "SELECT delta, source_id FROM wallet_ledger WHERE user_id = $1 AND source = 'alipay_refund'",
+        user,
+    )
+    assert ledger["delta"] == -wallet.ticket_subunits(30)
+    assert ledger["source_id"] == resp.json()["out_request_no"]
+
+
+async def test_lost_refund_response_is_settled_by_reconcile_without_double_refund(world: World):
+    from app.services.payments.alipay import refunds
+
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    out_trade_no = await world.paid_order(user, "ali.vip.quarter")
+
+    world.alipay.lose_next_refund_response = True
+    resp = await world.refund(admin, out_trade_no)
+    assert resp.status_code == 502 and resp.json()["detail"] == "alipay_refund_uncertain"
+    # 支付宝其实已经退了，但我方不确定：不回收权益，退款单留在 pending。
+    assert (await world.status(user, out_trade_no)).json()["vip_is_active"]
+    pending = await world.row(
+        "SELECT out_request_no, status FROM alipay_refunds WHERE out_trade_no = $1", out_trade_no
+    )
+    assert pending["status"] == "pending"
+
+    await world.db.execute_raw(
+        "UPDATE alipay_refunds SET updated_at = updated_at - interval '5 minutes' "
+        "WHERE out_trade_no = $1", out_trade_no,
+    )
+    counts = await refunds.reconcile_pending_refunds()
+    assert counts["settled"] == 1 and counts["failed"] == 0
+    state = (await world.status(user, out_trade_no)).json()
+    assert state["status"] == "refunded" and not state["vip_is_active"]
+    assert list(world.alipay.refunds) == [pending["out_request_no"]]
+
+
+async def test_admin_retry_after_lost_response_reuses_request_no(world: World):
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    out_trade_no = await world.paid_order(user, "ali.ticket.10")
+
+    world.alipay.lose_next_refund_response = True
+    assert (await world.refund(admin, out_trade_no)).status_code == 502
+    # 管理员再点一次：原请求号重提，支付宝回 fund_change=N，查询确认后收尾。
+    retry = await world.refund(admin, out_trade_no)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["status"] == "success" and retry.json()["replay"] is True
+    assert len(world.alipay.refunds) == 1
+    assert world.alipay.calls.count("alipay.trade.fastpay.refund.query") == 1
+
+
+async def test_rejected_refund_fails_cleanly_and_can_be_retried(world: World):
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    out_trade_no = await world.paid_order(user, "ali.ticket.10")
+
+    world.alipay.trades[out_trade_no]["trade_status"] = "WAIT_BUYER_PAY"  # 支付宝侧不让退
+    resp = await world.refund(admin, out_trade_no)
+    assert resp.status_code == 502
+    assert resp.json()["detail"] == "alipay_refund_failed:ACQ.TRADE_STATUS_ERROR"
+    failed = await world.row(
+        "SELECT status, fail_reason FROM alipay_refunds WHERE out_trade_no = $1", out_trade_no
+    )
+    assert failed == {"status": "failed", "fail_reason": "ACQ.TRADE_STATUS_ERROR"}
+    assert (await world.status(user, out_trade_no)).json()["status"] == "granted"
+
+    world.alipay.trades[out_trade_no]["trade_status"] = "TRADE_SUCCESS"
+    retry = await world.refund(admin, out_trade_no)
+    assert retry.status_code == 200 and retry.json()["status"] == "success"
+    rows = await world.db.query_raw(
+        "SELECT status FROM alipay_refunds WHERE out_trade_no = $1 ORDER BY created_at", out_trade_no
+    )
+    assert [r["status"] for r in rows] == ["failed", "success"]
+
+
+async def test_failed_order_refund_returns_money_only(world: World):
+    """金额不符被拒发的订单：原路退钱，不动钱包。"""
+    user = await world.make_user()
+    admin = await world.make_user(role="admin")
+    order = await world.order(user, "ali.ticket.10")
+    world.alipay.open_cashier(order["order_string"])
+    world.alipay.pay(order["out_trade_no"])
+    # 支付宝侧实收 2.00（与我方订单价不符）：结算拒发，落 failed。
+    world.alipay.trades[order["out_trade_no"]]["total_amount"] = "2.00"
+    assert (await world.notify(world.alipay.notification(order["out_trade_no"]))).text == "success"
+    row = await world.row(
+        "SELECT status FROM alipay_orders WHERE out_trade_no = $1", order["out_trade_no"]
+    )
+    assert row["status"] == "failed"
+
+    resp = await world.refund(admin, order["out_trade_no"])
+    assert resp.status_code == 200 and resp.json()["status"] == "success"
+    (refund,) = world.alipay.refunds.values()
+    assert refund["amount"] == "2.00", "原路退回用户实际付的钱"
+    ledger = await world.row(
+        "SELECT COUNT(*)::int AS n FROM wallet_ledger WHERE user_id = $1", user
+    )
+    assert ledger["n"] == 0

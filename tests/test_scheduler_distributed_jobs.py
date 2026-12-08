@@ -144,11 +144,11 @@ async def test_alipay_reconcile_runs_after_orders_are_switched_off_only_with_key
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('order_failed,notify_failed,reported', [
-    (0, 0, False), (1, 0, True), (0, 2, True),
+@pytest.mark.parametrize('order_failed,notify_failed,refund_failed,reported', [
+    (0, 0, 0, False), (1, 0, 0, True), (0, 2, 0, True), (0, 0, 1, True),
 ])
 async def test_alipay_reconcile_reports_only_when_still_failing(
-        monkeypatch, order_failed, notify_failed, reported):
+        monkeypatch, order_failed, notify_failed, refund_failed, reported):
     from app.config import settings
 
     monkeypatch.setattr(settings, 'alipay_enabled', True)
@@ -161,6 +161,9 @@ async def test_alipay_reconcile_reports_only_when_still_failing(
                new=AsyncMock(return_value=counts)), \
          patch('app.services.payments.alipay.reconcile.retry_failed_notifications',
                new=AsyncMock(return_value=(1, notify_failed))), \
+         patch('app.services.payments.alipay.refunds.reconcile_pending_refunds',
+               new=AsyncMock(return_value={'scanned': 1, 'settled': 0, 'pending': 0,
+                                           'failed': refund_failed})), \
          patch.object(scheduler_mod, '_job_failed') as failed:
         await scheduler_mod._run_alipay_reconcile()
     assert failed.called is reported
