@@ -50,6 +50,7 @@ APPLE_PRODUCTS: dict[str, IapProduct] = {
     f"{_PREFIX}.vip.month": IapProduct(f"{_PREFIX}.vip.month", KIND_CONSUMABLE, vip_days=31),
     f"{_PREFIX}.vip.quarter": IapProduct(f"{_PREFIX}.vip.quarter", KIND_CONSUMABLE, vip_days=93),
     f"{_PREFIX}.vip.year": IapProduct(f"{_PREFIX}.vip.year", KIND_CONSUMABLE, vip_days=372),
+    f"{_PREFIX}.vip.year3": IapProduct(f"{_PREFIX}.vip.year3", KIND_CONSUMABLE, vip_days=1095),
     # ── ¥1 体验（消耗型 30 天；账号级"仅一次"由 vip_trial_used 软控，见 grant.py）──
     f"{_PREFIX}.vip.trial": IapProduct(f"{_PREFIX}.vip.trial", KIND_CONSUMABLE, vip_days=30),
     # ── 钞票充值（消耗型）——与 store_data.dart 的 _ticketRechargePacks 档位一致 ──

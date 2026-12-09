@@ -463,14 +463,14 @@ async def test_app_wechat_account_buys_in_service_account_and_refunds(world: Wor
 
     catalog = (await world.http.get("/pay/wechat/catalog", headers=world.auth(app_user))).json()
     assert catalog["enabled"] and catalog["openid_bound"]
-    assert [p["price_fen"] for p in catalog["vip_plans"]] == [3900, 8900, 24900]
+    assert [p["price_fen"] for p in catalog["vip_plans"]] == [990, 1990, 6900, 9900]
 
     # 下单：服务号 openid 下单，JSAPI 参数签名有效。
     vip = await world.order(app_user, "wx.vip.month")
     _verify_pay_sign(world, vip["pay_params"])
     sent = world.wechat.orders[vip["out_trade_no"]]["request"]
     assert sent["payer"]["openid"] == "oa-openid-alice"
-    assert sent["amount"] == {"total": 3900, "currency": "CNY"}
+    assert sent["amount"] == {"total": 990, "currency": "CNY"}
     assert (await world.status(app_user, vip["out_trade_no"]))["status"] == "created"
 
     # 付款 → 签名加密的回调 → 到账。

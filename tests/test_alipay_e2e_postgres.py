@@ -363,10 +363,10 @@ async def test_buy_vip_and_tickets_via_notification(world: World):
     user = await world.make_user()
 
     vip = await world.order(user, "ali.vip.month")
-    assert vip["amount_fen"] == 3900
+    assert vip["amount_fen"] == 990
     params = world.alipay.open_cashier(vip["order_string"])
     biz = json.loads(params["biz_content"])
-    assert biz["total_amount"] == "39.00" and biz["product_code"] == "QUICK_MSECURITY_PAY"
+    assert biz["total_amount"] == "9.90" and biz["product_code"] == "QUICK_MSECURITY_PAY"
     assert (await world.status(user, vip["out_trade_no"])).json()["status"] == "created"
 
     world.alipay.pay(vip["out_trade_no"])
@@ -381,7 +381,7 @@ async def test_buy_vip_and_tickets_via_notification(world: World):
         "SELECT trade_no, paid_amount_fen, raw_payload::text AS raw FROM alipay_orders "
         "WHERE out_trade_no = $1", vip["out_trade_no"],
     )
-    assert order["paid_amount_fen"] == 3900 and order["trade_no"]
+    assert order["paid_amount_fen"] == 990 and order["trade_no"]
     assert "138****0000" not in order["raw"], "买家账号不能落库"
     wallet = await world.row("SELECT vip_until FROM user_wallets WHERE user_id = $1", user)
     assert wallet["vip_until"] is not None
@@ -599,7 +599,7 @@ async def test_admin_refunds_vip_once_and_revokes_membership(world: World):
     assert again.status_code == 409  # 订单已是 refunded
     assert len(world.alipay.refunds) == 1
     (refund,) = world.alipay.refunds.values()
-    assert refund["amount"] == "39.00"
+    assert refund["amount"] == "9.90"
 
     row = await world.row(
         "SELECT r.status, r.actor_id, r.raw_payload::text AS raw, o.refunded_fen "
@@ -607,7 +607,7 @@ async def test_admin_refunds_vip_once_and_revokes_membership(world: World):
         "WHERE r.out_trade_no = $1", out_trade_no,
     )
     assert row["status"] == "success" and row["actor_id"] == admin
-    assert row["refunded_fen"] == 3900
+    assert row["refunded_fen"] == 990
     assert "138****0000" not in row["raw"], "付款人账号不能落库"
 
     listing = await world.http.get(
@@ -742,11 +742,11 @@ async def test_merchant_platform_refund_notification_revokes_membership(world: W
     # 我方先有一张结果不确定、支付宝从没受理的 pending 单（后台退款超时留下的）。
     await world.db.execute_raw(
         "INSERT INTO alipay_refunds (out_request_no, out_trade_no, user_id, amount_fen, status)"
-        " VALUES ('AROURS1', $1, $2, 3900, 'pending')", out_trade_no, user,
+        " VALUES ('AROURS1', $1, $2, 990, 'pending')", out_trade_no, user,
     )
     world.alipay.trades[out_trade_no]["trade_status"] = "TRADE_CLOSED"
     notice = world.alipay.notification(
-        out_trade_no, out_biz_no="HZRF001", refund_fee="39.00",
+        out_trade_no, out_biz_no="HZRF001", refund_fee="9.90",
         gmt_refund="2026-12-08 10:34:44.340",
     )
     assert (await world.notify(notice)).text == "success"
@@ -763,7 +763,7 @@ async def test_merchant_platform_refund_notification_revokes_membership(world: W
          "fail_reason": None},
     ]
     # 支付宝重推（新 notify_id）：幂等，不再扣第二次。
-    again = world.alipay.notification(out_trade_no, out_biz_no="HZRF001", refund_fee="39.00")
+    again = world.alipay.notification(out_trade_no, out_biz_no="HZRF001", refund_fee="9.90")
     assert (await world.notify(again)).text == "success"
     assert world.alipay.refunds == {}, "全程没有调用退款接口"
 
@@ -796,7 +796,7 @@ async def test_admin_order_detail_and_exception_summary(world: World):
 
     # 部分退款通知：不自动收回，落进"退款通知没有对应退款单"。
     partial = await world.paid_order(user, "ali.vip.month")
-    notice = world.alipay.notification(partial, out_biz_no="HZPART1", refund_fee="10.00")
+    notice = world.alipay.notification(partial, out_biz_no="HZPART1", refund_fee="5.00")
     assert (await world.notify(notice)).text == "success"
     # 下单后体验资格被用掉再付款：钱收了没发货，落进 paid_not_granted。
     other = await world.make_user()
@@ -810,7 +810,7 @@ async def test_admin_order_detail_and_exception_summary(world: World):
     # 卡住的退款单：建单超过 30 分钟仍 pending。
     await world.db.execute_raw(
         "INSERT INTO alipay_refunds (out_request_no, out_trade_no, user_id, amount_fen, status,"
-        " created_at) VALUES ('ARSTUCK1', $1, $2, 3900, 'pending',"
+        " created_at) VALUES ('ARSTUCK1', $1, $2, 990, 'pending',"
         " CURRENT_TIMESTAMP - make_interval(mins => 31))", partial, user,
     )
 
@@ -939,7 +939,7 @@ async def test_official_bill_reconcile_records_diffs_without_touching_orders(wor
         }, "上一轮按空账单核出的差异必须被整批替换"
         diff = state["diffs"][("amount_mismatch", mismatched)]
         assert (diff["bill_amount_fen"], diff["our_amount_fen"], diff["our_status"]) == (
-            3800, 3900, "granted"
+            3800, 990, "granted"
         )
         assert state["diffs"][("not_recorded", unpaid)]["our_status"] == "created"
         assert state["diffs"][("unknown_order", "ALGHOST1")]["detail"] == "T5"

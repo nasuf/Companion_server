@@ -5,7 +5,7 @@
 权益语义（VIP 天数 / 钞票数），以及 `vip/entitlements.py` 里合并出 `vip_until`
 的那一步。
 
-价格与微信渠道逐项一致（月卡 ¥39、季卡 ¥89、年卡 ¥249、体验 ¥1、钞票
+价格与微信渠道逐项一致（月卡 ¥9.9、季卡 ¥19.9、年卡 ¥69、3年卡 ¥99、体验 ¥1、钞票
 1/8/18/30/98/198 元）：同一档位在安卓上两种付款方式必须同价，否则用户换个支付
 方式就看到另一个价钱。改价必须同步改这里、微信 catalog 和 Flutter。
 
@@ -50,9 +50,10 @@ class AlipayProduct:
 
 
 _VIP_PRODUCTS: tuple[AlipayProduct, ...] = (
-    AlipayProduct("ali.vip.month", "月卡", 3900, 6900, vip_days=31),
-    AlipayProduct("ali.vip.quarter", "季卡", 8900, 16500, vip_days=93),
-    AlipayProduct("ali.vip.year", "年卡", 24900, 39900, vip_days=372, badge="最划算"),
+    AlipayProduct("ali.vip.month", "月卡", 990, vip_days=31),
+    AlipayProduct("ali.vip.quarter", "季卡", 1990, vip_days=93),
+    AlipayProduct("ali.vip.year", "年卡", 6900, vip_days=372),
+    AlipayProduct("ali.vip.year3", "3年卡", 9900, vip_days=1095, badge="最划算"),
 )
 
 # ¥1 体验：账号级限购一次，由 user_wallets.vip_trial_used 软控（见 orders.py），

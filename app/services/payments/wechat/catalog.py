@@ -5,7 +5,7 @@
 `vip/entitlements.py` 里合并出 `vip_until` 的那一步。
 
 价格与 Flutter `store_subscription_view.dart` / `store_data.dart` 的档位一致
-（月卡 ¥39、季卡 ¥89、年卡 ¥249、体验 ¥1、钞票 1/8/18/30/98/198 元）。改价必须
+（月卡 ¥9.9、季卡 ¥19.9、年卡 ¥69、3年卡 ¥99、体验 ¥1、钞票 1/8/18/30/98/198 元）。改价必须
 同步改这里和 Flutter，并在 Web H5 上核对——H5 价格由服务端下发，不由前端决定。
 
 内测不开连续包月：微信侧的「支付中签约」审核更严，且自动续费的退订/对账链路
@@ -49,9 +49,10 @@ class WechatProduct:
 
 
 _VIP_PRODUCTS: tuple[WechatProduct, ...] = (
-    WechatProduct("wx.vip.month", "月卡", 3900, 6900, vip_days=31),
-    WechatProduct("wx.vip.quarter", "季卡", 8900, 16500, vip_days=93),
-    WechatProduct("wx.vip.year", "年卡", 24900, 39900, vip_days=372, badge="最划算"),
+    WechatProduct("wx.vip.month", "月卡", 990, vip_days=31),
+    WechatProduct("wx.vip.quarter", "季卡", 1990, vip_days=93),
+    WechatProduct("wx.vip.year", "年卡", 6900, vip_days=372),
+    WechatProduct("wx.vip.year3", "3年卡", 9900, vip_days=1095, badge="最划算"),
 )
 
 # ¥1 体验：账号级限购一次，由 user_wallets.vip_trial_used 软控（见 grant.py），

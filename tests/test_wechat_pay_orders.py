@@ -383,13 +383,13 @@ async def test_create_order_uses_server_price(monkeypatch, no_side_effects):
         user_id="user-1", product_id="wx.vip.year", openid="o-1"
     )
 
-    assert captured["body"]["amount"] == {"total": 24900, "currency": "CNY"}
-    assert result["amount_fen"] == 24900
+    assert captured["body"]["amount"] == {"total": 6900, "currency": "CNY"}
+    assert result["amount_fen"] == 6900
     assert result["out_trade_no"].startswith("BS")
     # 订单行记录的是服务端价格与权益快照。
     insert_sql, insert_args = fake_db.executes[0]
     assert "INSERT INTO wechat_pay_orders" in insert_sql
-    assert 24900 in insert_args and 372 in insert_args
+    assert 6900 in insert_args and 372 in insert_args
 
 
 async def test_create_order_marks_failure_when_prepay_rejected(
@@ -444,9 +444,9 @@ async def test_close_only_touches_unpaid_orders(monkeypatch):
 
 
 def test_catalog_prices_match_flutter_tiers():
-    """价格与 Flutter 端一致（月 39 / 季 89 / 年 249 / 体验 1；钞票 1/8/18/30/98/198）。"""
-    assert [p.price_fen for p in catalog.VIP_PRODUCTS] == [3900, 8900, 24900]
-    assert [p.vip_days for p in catalog.VIP_PRODUCTS] == [31, 93, 372]
+    """价格与 Flutter 端一致（月 9.9 / 季 19.9 / 年 69 / 3年 99 / 体验 1；钞票 1/8/18/30/98/198）。"""
+    assert [p.price_fen for p in catalog.VIP_PRODUCTS] == [990, 1990, 6900, 9900]
+    assert [p.vip_days for p in catalog.VIP_PRODUCTS] == [31, 93, 372, 1095]
     assert catalog.TRIAL_PRODUCT.price_fen == 100
     assert catalog.TRIAL_PRODUCT.vip_days == 30
     assert [p.price_fen for p in catalog.TICKET_PRODUCTS] == [

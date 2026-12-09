@@ -16,6 +16,7 @@ _PRODUCT_LABELS: dict[str, str] = {
     "com.bansheng.vip.month": "月卡",
     "com.bansheng.vip.quarter": "季卡",
     "com.bansheng.vip.year": "年卡",
+    "com.bansheng.vip.year3": "3年卡",
     "com.bansheng.vip.trial": "体验会员",
 }
 
