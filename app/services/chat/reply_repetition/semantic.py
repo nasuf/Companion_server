@@ -190,8 +190,11 @@ def _log_late_error(task: asyncio.Task) -> None:
 
 
 def _skipped(ctx) -> bool:
+    # 历史回忆的答案已逐项核对过, 发出前 (normalize_reply) 不再查复读; 这里不起任务,
+    # 否则向量照算 (花钱) 却没人收尾
     return bool(ctx.reply_is_fallback or getattr(ctx, "contradiction_inquiry", None)
-                or getattr(ctx, "crisis_care_turn", False))
+                or getattr(ctx, "crisis_care_turn", False)
+                or ctx.response_diagnostics.get("historical_recall_required"))
 
 
 def start(ctx, policy: Policy | None = None) -> None:
@@ -233,9 +236,9 @@ async def apply(ctx, policy: Policy | None = None) -> None:
     policy = current() if policy is None else policy
     record = _record(ctx)
     loop = asyncio.get_running_loop()
-    try:
-        vectors = await asyncio.wait_for(asyncio.shield(task), timeout=_WAIT_S)
-    except TimeoutError:
+    # wait 不取消任务, 也不抛错: 截止那一轮刚好算完的任务算完成, 不会被当成超时
+    done, _ = await asyncio.wait({task}, timeout=_WAIT_S)
+    if not done:
         # Let it finish in the background: the vectors land in the embedding
         # cache, so next turn's "previous bubbles" are free. Cancelling here
         # meant every turn re-embedded the last turn from scratch.
@@ -243,6 +246,8 @@ async def apply(ctx, policy: Policy | None = None) -> None:
         record["status"] = "timeout"
         record["elapsed_ms"] = round((loop.time() - ctx.semantic_repetition_started) * 1000)
         return
+    try:
+        vectors = task.result()
     except Exception as exc:  # 向量服务出错: 放行, 只记下来
         record["status"] = "error"
         record["error"] = type(exc).__name__

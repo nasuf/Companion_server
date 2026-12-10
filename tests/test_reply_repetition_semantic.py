@@ -164,6 +164,52 @@ async def test_skipped_turns_and_no_previous_turn():
     assert await semantic.apply(_ctx(["x"]), ON) is None  # 没有启动任务: 什么都不做
 
 
+async def test_historical_answers_start_no_embedding_task(monkeypatch):
+    calls = []
+
+    async def counted(texts):
+        calls.append(texts)
+        return [[1.0, 0.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(semantic, "_embed_texts", counted)
+    ctx = _ctx(["今天真是累坏你了呀"])
+    ctx.response_diagnostics["historical_recall_required"] = True
+    semantic.start(ctx, ON)
+    assert ctx.semantic_repetition_task is None and calls == []
+    assert ctx.response_diagnostics["reply_repetition"]["semantic"]["status"] == "not_applicable"
+
+
+async def test_a_timeout_raised_by_the_task_itself_is_an_error(monkeypatch):
+    async def fast_timeout(text):
+        raise TimeoutError
+
+    monkeypatch.setattr(semantic, "_embed_texts", _per_text(fast_timeout))
+    ctx = _ctx(["今天真是累坏你了呀", "面也挺好的"])
+    assert await _run(ctx) == {"status": "error", "error": "TimeoutError"}
+    assert len(ctx.replies) == 2
+
+
+@pytest.mark.parametrize("outcome", ["ok", "fail"])
+async def test_a_task_finishing_on_the_deadline_is_judged_by_its_own_result(monkeypatch, outcome):
+    # 任务和等待在同一轮事件循环到期: 按任务自己的结果记, 不能记成超时或 TimeoutError。
+    # gate 的计时器先于 apply 的等待创建, 同时到期时先跑, 任务在 apply 醒来前就已算完
+    loop = asyncio.get_running_loop()
+    gate = loop.create_future()
+
+    async def on_deadline(texts):
+        await gate
+        if outcome == "fail":
+            raise RuntimeError("rate limited")
+        return [next((v for k, v in GROUPS.items() if k in t), [0.0, 0.0, 1.0]) for t in texts]
+
+    monkeypatch.setattr(semantic, "_embed_texts", on_deadline)
+    monkeypatch.setattr(semantic, "_WAIT_S", 0.02)
+    loop.call_later(0.02, gate.set_result, None)
+    record = await _run(_ctx(["今天真是累坏你了呀", "面也挺好的"]))
+    expected = {"status": "error", "error": "RuntimeError"} if outcome == "fail" else {"status": "dropped"}
+    assert {k: record.get(k) for k in expected} == expected
+
+
 def test_previous_bubbles_skip_cards_short_lines_old_turns_and_keep_three_turns():
     rows = [_row("u0", "user", "在吗", 3000), _row("old", "assistant", "这是一天多以前说的长句子", 2000)]
     for i in range(4):
@@ -264,7 +310,8 @@ async def test_cache_outage_still_embeds_and_request_errors_propagate(monkeypatc
         raise TimeoutError
 
     monkeypatch.setattr(semantic, "_request", boom)
-    with pytest.raises(TimeoutError):  # apply 记成 timeout 放行 (其他异常记 error)
+    # 线上请求超时 5s 远晚于 0.5s 的等待, apply 先记 timeout; 0.5s 内就抛的才记 error
+    with pytest.raises(TimeoutError):
         await semantic._embed_texts(["另一句话"])
 
 
@@ -291,7 +338,7 @@ async def test_one_failed_batch_still_caches_the_batches_that_finished(monkeypat
     monkeypatch.setattr(cache, "cache_set", fake_set)
     monkeypatch.setattr(semantic, "_request", half_down)
     texts = [f"新句子{i:02d}" for i in range(11)]
-    with pytest.raises(TimeoutError):  # 这一轮仍放行, apply 记成 timeout
+    with pytest.raises(TimeoutError):  # 这一轮仍放行 (线上请求超时晚于等待, 记 timeout)
         await semantic._embed_texts(texts)
     assert sorted(i for _, i in store) == texts[:10]
 
