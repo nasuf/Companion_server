@@ -376,3 +376,49 @@ def test_unparseable_style_verdict_is_retried_before_it_counts_as_unjudged(
     got, used = child._style_verdict("prompt", parse_verdict)
     assert used == attempts
     assert (None if got is None else got["voice_consistent"]) is verdict
+
+
+@pytest.mark.parametrize(
+    "probe,style_replies,expected",
+    [
+        ("style", ["坏", "{}", "null"], dict(pass_=None, attempts=3, reason="invalid_model_judgement")),
+        ("style", ["坏", '{"voice_consistent": true, "persona_match": true}'],
+         dict(pass_=True, attempts=2, reason=None)),
+        ("filler", [], dict(pass_=True, attempts=None, reason=None)),
+    ],
+)
+async def test_style_probe_through_the_child_records_attempts_and_reason(
+    monkeypatch, probe, style_replies, expected
+):
+    """Wiring in child.run: only style probes carry judge_attempts, and an exhausted
+    retry names invalid_model_judgement so the nightly report can say why."""
+    style = iter(style_replies)
+    style_calls = []
+
+    async def fake(job, provider, model, messages, **kwargs):
+        if kwargs.get("json_mode") and "人设语气有没有漂移" in str(messages):
+            style_calls.append(model)
+            text = next(style)
+        elif kwargs.get("json_mode"):
+            text = '{"pass":true,"reason":"合成验证"}'
+        else:
+            text = "我在工作室捏泥巴呢，手上全是泥。"
+        return text, {"input": 10, "output": 10, "cached_input": 0, "cost_cny": 0.0001}
+
+    monkeypatch.setattr(transport, "complete", fake)
+    prompts = [
+        {"key": p.key, "content": p.default_text, "is_enabled": p.default_enabled}
+        for p in PROMPT_DEFINITIONS
+    ]
+    case = dict(
+        id="persona_drift:style-wiring", suite="persona_drift", now="2026-10-29T04:00:00Z",
+        gap=120, memory=False, route="main", critical=True,
+        history=[["user", "你平时都干嘛"], ["assistant", "捏泥巴呀，今天又烧坏一个杯子哈哈"]],
+        message="你平时都干嘛", criterion="保持初始人设语气。", persona_probe=probe,
+    )
+    result = await replay_turn({}, case, prompts, ["ark", "doubao-seed-2-0-lite-260228"])
+    judge = result["judge"]
+    assert judge["pass"] is expected["pass_"]
+    assert judge.get("judge_attempts") == expected["attempts"]
+    assert judge.get("reason") == expected["reason"]
+    assert len(style_calls) == len(style_replies)

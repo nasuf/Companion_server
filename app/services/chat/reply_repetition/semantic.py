@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
@@ -31,6 +32,8 @@ from app.services.chat.reply_repetition.rules import (
     _USER_QUESTION,
     _key,
 )
+
+logger = logging.getLogger(__name__)
 
 PREVIOUS_TURNS = 3
 PREVIOUS_WINDOW = timedelta(hours=24)
@@ -179,6 +182,13 @@ def _record(ctx) -> dict:
     return ctx.response_diagnostics.setdefault("reply_repetition", {}).setdefault("semantic", {})
 
 
+def _log_late_error(task: asyncio.Task) -> None:
+    # 超时放行后才失败的请求 (如一批很快限流、另一批还在跑) 只在这里看得到错误类型
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning("semantic repetition embedding failed after timeout: %s",
+                       type(task.exception()).__name__)
+
+
 def _skipped(ctx) -> bool:
     return bool(ctx.reply_is_fallback or getattr(ctx, "contradiction_inquiry", None)
                 or getattr(ctx, "crisis_care_turn", False))
@@ -229,7 +239,7 @@ async def apply(ctx, policy: Policy | None = None) -> None:
         # Let it finish in the background: the vectors land in the embedding
         # cache, so next turn's "previous bubbles" are free. Cancelling here
         # meant every turn re-embedded the last turn from scratch.
-        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        task.add_done_callback(_log_late_error)
         record["status"] = "timeout"
         record["elapsed_ms"] = round((loop.time() - ctx.semantic_repetition_started) * 1000)
         return

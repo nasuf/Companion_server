@@ -130,6 +130,21 @@ async def test_slow_embeddings_never_hold_the_reply(monkeypatch):
     assert task.done() and not task.cancelled()
 
 
+async def test_an_error_after_the_timeout_is_still_logged_by_type(monkeypatch, caplog):
+    async def slow_then_fail(text):
+        await asyncio.sleep(0.05)
+        raise RuntimeError("rate limited")
+
+    monkeypatch.setattr(semantic, "_embed_texts", _per_text(slow_then_fail))
+    monkeypatch.setattr(semantic, "_WAIT_S", 0.01)
+    ctx = _ctx(["今天真是累坏你了呀", "面也挺好的"])
+    with caplog.at_level("WARNING", logger=semantic.__name__):
+        assert (await _run(ctx))["status"] == "timeout"
+        await asyncio.gather(ctx.semantic_repetition_task, return_exceptions=True)
+    assert [r.getMessage() for r in caplog.records] == [
+        "semantic repetition embedding failed after timeout: RuntimeError"]
+
+
 async def test_embedding_errors_let_the_reply_through(monkeypatch):
     async def boom(text):
         raise RuntimeError("ollama down")
@@ -249,7 +264,7 @@ async def test_cache_outage_still_embeds_and_request_errors_propagate(monkeypatc
         raise TimeoutError
 
     monkeypatch.setattr(semantic, "_request", boom)
-    with pytest.raises(TimeoutError):  # 由 apply 记成 error 放行
+    with pytest.raises(TimeoutError):  # apply 记成 timeout 放行 (其他异常记 error)
         await semantic._embed_texts(["另一句话"])
 
 
@@ -276,7 +291,7 @@ async def test_one_failed_batch_still_caches_the_batches_that_finished(monkeypat
     monkeypatch.setattr(cache, "cache_set", fake_set)
     monkeypatch.setattr(semantic, "_request", half_down)
     texts = [f"新句子{i:02d}" for i in range(11)]
-    with pytest.raises(TimeoutError):  # 这一轮仍按出错放行
+    with pytest.raises(TimeoutError):  # 这一轮仍放行, apply 记成 timeout
         await semantic._embed_texts(texts)
     assert sorted(i for _, i in store) == texts[:10]
 
