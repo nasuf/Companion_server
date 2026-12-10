@@ -305,7 +305,7 @@ async def test_create_order_passes_time_expire(monkeypatch, no_side_effects):
         return {"prepay_id": "prepay-1"}
 
     monkeypatch.setattr(orders.transport, "request", fake_request)
-    monkeypatch.setattr(orders.transport, "jsapi_pay_params", lambda prepay_id: {})
+    monkeypatch.setattr(orders.transport, "jsapi_pay_params", lambda app_id, prepay_id: {})
 
     await orders.create_order(user_id="user-1", product_id="wx.vip.month", openid="o-1")
 
@@ -376,7 +376,7 @@ async def test_create_order_uses_server_price(monkeypatch, no_side_effects):
 
     monkeypatch.setattr(orders.transport, "request", fake_request)
     monkeypatch.setattr(
-        orders.transport, "jsapi_pay_params", lambda prepay_id: {"package": prepay_id}
+        orders.transport, "jsapi_pay_params", lambda app_id, prepay_id: {"package": prepay_id}
     )
 
     result = await orders.create_order(
@@ -412,7 +412,7 @@ async def test_create_order_marks_failure_when_prepay_rejected(
         await orders.create_order(
             user_id="user-1", product_id="wx.vip.month", openid="o-1"
         )
-    assert any("jsapi_prepay_failed" in sql for sql, _ in fake_db.executes)
+    assert any("jsapi_prepay_failed" in args for _, args in fake_db.executes)
 
 
 async def test_missing_prepay_id_is_not_treated_as_success(monkeypatch, no_side_effects):
@@ -467,3 +467,101 @@ def test_product_ids_do_not_collide_with_apple():
     from app.services.payments import catalog as apple_catalog
 
     assert not set(catalog.WECHAT_PRODUCTS) & set(apple_catalog.APPLE_PRODUCTS)
+
+
+async def test_app_order_uses_mobile_app_id_and_no_payer(monkeypatch, no_side_effects):
+    """安卓 App 内下单：走 /app 接口、用移动应用 appid、不带 payer，返回 PayReq 参数。"""
+    fake_db = _FakeDb(_FakeTx([]), rows=[[{"vip_trial_used": False}]])
+    monkeypatch.setattr(orders, "db", fake_db)
+    monkeypatch.setattr(settings, "wechat_h5_app_id", "wxh5")
+    monkeypatch.setattr(settings, "wechat_mobile_app_id", "wxmobile")
+    monkeypatch.setattr(settings, "wechatpay_mch_id", "1900000109")
+    captured = {}
+
+    async def fake_request(method, path, *, body=None, verify_response=True):
+        captured.update(path=path, body=body)
+        return {"prepay_id": "prepay-app"}
+
+    monkeypatch.setattr(orders.transport, "request", fake_request)
+    monkeypatch.setattr(
+        orders.transport,
+        "app_pay_params",
+        lambda app_id, prepay_id: {"appid": app_id, "prepayid": prepay_id},
+    )
+
+    result = await orders.create_order(
+        user_id="user-1", product_id="wx.vip.year3", trade=orders.TRADE_APP
+    )
+
+    assert captured["path"] == "/v3/pay/transactions/app"
+    assert captured["body"]["appid"] == "wxmobile"
+    assert "payer" not in captured["body"]
+    assert captured["body"]["amount"] == {"total": 9900, "currency": "CNY"}
+    assert result["pay_params"] == {"appid": "wxmobile", "prepayid": "prepay-app"}
+    insert_sql, insert_args = fake_db.executes[0]
+    assert "INSERT INTO wechat_pay_orders" in insert_sql
+    assert "wxmobile" in insert_args and None in insert_args and 1095 in insert_args
+
+
+@pytest.mark.parametrize(
+    "trade,openid,setting,name",
+    [
+        ("app", None, "wechat_mobile_app_id", "WECHAT_MOBILE_APP_ID"),
+        ("jsapi", "o-1", "wechat_h5_app_id", "WECHAT_H5_APP_ID"),
+    ],
+)
+async def test_order_requires_its_app_id(
+    trade, openid, setting, name, monkeypatch, no_side_effects
+):
+    """appid 没配：落库、调微信之前就报配置错，不留一张调不起来的订单。"""
+    from app.services.payments.wechat.errors import WechatPayConfigError
+
+    fake_db = _FakeDb(_FakeTx([]))
+    monkeypatch.setattr(orders, "db", fake_db)
+    monkeypatch.setattr(settings, setting, " ")
+    with pytest.raises(WechatPayConfigError, match=name):
+        await orders.create_order(
+            user_id="user-1", product_id="wx.vip.month", openid=openid, trade=trade
+        )
+    assert fake_db.executes == []
+
+
+@pytest.mark.parametrize(
+    "trade,openid", [("app", "o-1"), ("jsapi", None), ("native", None)]
+)
+async def test_create_order_rejects_mismatched_trade_and_openid(trade, openid):
+    with pytest.raises(ValueError):
+        await orders.create_order(
+            user_id="user-1", product_id="wx.vip.month", openid=openid, trade=trade
+        )
+
+
+async def test_app_prepay_failure_is_recorded_per_trade(monkeypatch, no_side_effects):
+    from app.services.payments.wechat.errors import WechatPayUpstreamError
+
+    fake_db = _FakeDb(_FakeTx([]), rows=[[{"vip_trial_used": False}]])
+    monkeypatch.setattr(orders, "db", fake_db)
+    monkeypatch.setattr(settings, "wechat_mobile_app_id", "wxmobile")
+    monkeypatch.setattr(settings, "wechatpay_mch_id", "1900000109")
+
+    async def rejected(method, path, *, body=None, verify_response=True):
+        raise WechatPayUpstreamError("bad", status_code=400, code="PARAM_ERROR")
+
+    monkeypatch.setattr(orders.transport, "request", rejected)
+    with pytest.raises(WechatPayUpstreamError):
+        await orders.create_order(
+            user_id="user-1", product_id="wx.vip.month", trade=orders.TRADE_APP
+        )
+    assert any("app_prepay_rejected: PARAM_ERROR" in args for _, args in fake_db.executes)
+
+    async def timeout(method, path, *, body=None, verify_response=True):
+        raise RuntimeError("timeout")
+
+    fake_db.executes.clear()
+    fake_db._rows = [[{"vip_trial_used": False}]]
+    monkeypatch.setattr(orders.transport, "request", timeout)
+    with pytest.raises(RuntimeError):
+        await orders.create_order(
+            user_id="user-1", product_id="wx.vip.month", trade=orders.TRADE_APP
+        )
+    assert any("app_prepay_failed" in args for _, args in fake_db.executes)

@@ -198,7 +198,7 @@ def test_wrong_length_api_v3_key_rejected(wechatpay_keys, monkeypatch, bad_key):
 
 def test_jsapi_pay_params_signature_layout(wechatpay_keys):
     """H5 调起参数的签名串是 appId\\ntimeStamp\\nnonceStr\\npackage\\n。"""
-    params = transport.jsapi_pay_params("prepay-123")
+    params = transport.jsapi_pay_params("wxtestappid", "prepay-123")
     assert params["appId"] == "wxtestappid"
     assert params["package"] == "prepay_id=prepay-123"
     assert params["signType"] == "RSA"
@@ -208,6 +208,22 @@ def test_jsapi_pay_params_signature_layout(wechatpay_keys):
     )
     wechatpay_keys.public_key().verify(
         base64.b64decode(params["paySign"]),
+        message.encode("utf-8"),
+        padding.PKCS1v15(),
+        hashes.SHA256(),
+    )
+
+
+def test_app_pay_params_signature_layout(wechatpay_keys):
+    """App 调起参数的签名串是 appid\ntimestamp\nnoncestr\nprepayid\n，package 固定 Sign=WXPay。"""
+    params = transport.app_pay_params("wxmobile", "prepay-123")
+    assert params["appid"] == "wxmobile"
+    assert params["partnerid"] == settings.wechatpay_mch_id.strip()
+    assert params["prepayid"] == "prepay-123"
+    assert params["package"] == "Sign=WXPay"
+    message = f"wxmobile\n{params['timestamp']}\n{params['noncestr']}\nprepay-123\n"
+    wechatpay_keys.public_key().verify(
+        base64.b64decode(params["sign"]),
         message.encode("utf-8"),
         padding.PKCS1v15(),
         hashes.SHA256(),
@@ -377,12 +393,6 @@ def test_missing_merchant_identity_rejected(wechatpay_keys, monkeypatch):
     monkeypatch.setattr(settings, "wechatpay_cert_serial_no", "")
     with pytest.raises(WechatPayConfigError, match="WECHATPAY_MCH_ID"):
         transport.build_authorization(method="GET", url_path="/v3/q", body="")
-
-
-def test_missing_h5_app_id_rejected(wechatpay_keys, monkeypatch):
-    monkeypatch.setattr(settings, "wechat_h5_app_id", "")
-    with pytest.raises(WechatPayConfigError, match="WECHAT_H5_APP_ID"):
-        transport.jsapi_pay_params("wx-prepay")
 
 
 def test_non_rsa_keys_rejected(tmp_path, monkeypatch):

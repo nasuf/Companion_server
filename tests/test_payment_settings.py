@@ -9,7 +9,7 @@ from app.services.payments import availability
 @pytest.fixture
 def gate_db(monkeypatch):
     row = SimpleNamespace(realMoneyPaymentsEnabled=False, wechatPayPurchasesEnabled=False,
-                          alipayPurchasesEnabled=False, androidAutoRenewEnabled=False,
+                          alipayPurchasesEnabled=False, wechatAppPayEnabled=False,
                           offlineGiftEnabled=True)
     async def save(*, where, data):
         for field, value in data['update'].items():
@@ -104,7 +104,7 @@ def test_apple_and_wechat_switches_are_independent(api_client, auth_header, gate
     r = api_client.put('/admin-api/payment-settings', headers=admin, json={'wechat_pay_purchases_enabled': True})
     assert r.status_code == 200
     assert r.json() == {'real_money_payments_enabled': False, 'wechat_pay_purchases_enabled': True,
-                        'alipay_purchases_enabled': False, 'android_auto_renew_enabled': False}
+                        'alipay_purchases_enabled': False, 'wechat_app_pay_enabled': False}
     assert db.upsert.await_args.kwargs['data']['update'] == {'wechatPayPurchasesEnabled': True}
     assert row.realMoneyPaymentsEnabled is False
     # App 读的接口只有 Apple 的字段，形状和旧版一致。
@@ -148,26 +148,43 @@ async def test_service_rejects_unknown_or_empty_changes(gate_db, changes):
     db.upsert.assert_not_awaited()
 
 
-def test_android_store_settings_expose_both_android_flags(api_client, auth_header, gate_db):
-    """安卓商城一次读三个开关；Apple 的开关不出现在里面。"""
+def test_android_store_settings_expose_android_flags(api_client, auth_header, gate_db):
+    """安卓商城一次读三个开关；Apple 的开关和已下线的连续包月开关都不出现在里面。"""
     row, _ = gate_db
     admin = auth_header('operator', role='admin')
     user = auth_header('shopper')
     assert api_client.get('/store/android-settings', headers=user).json() == {
         'wechat_pay_purchases_enabled': False, 'alipay_purchases_enabled': False,
-        'android_auto_renew_enabled': False}
+        'wechat_app_pay_enabled': False}
     api_client.put('/admin-api/payment-settings', headers=admin,
-                   json={'android_auto_renew_enabled': True})
-    assert row.androidAutoRenewEnabled is True
-    # 只改安卓档位开关，微信支付、支付宝与 Apple 开关都不动。
+                   json={'wechat_app_pay_enabled': True})
+    assert row.wechatAppPayEnabled is True
+    # 只改 App 内微信支付，服务号微信、支付宝与 Apple 开关都不动。
     assert row.wechatPayPurchasesEnabled is False
     assert row.alipayPurchasesEnabled is False
     assert row.realMoneyPaymentsEnabled is False
     r = api_client.get('/store/android-settings', headers=user)
     assert r.headers['Cache-Control'] == 'no-store'
     assert r.json() == {'wechat_pay_purchases_enabled': False, 'alipay_purchases_enabled': False,
-                        'android_auto_renew_enabled': True}
+                        'wechat_app_pay_enabled': True}
     assert api_client.get('/store/android-settings').status_code == 401
+    # 旧后台再发连续包月开关：字段已删除，严格拒绝。
+    assert api_client.put('/admin-api/payment-settings', headers=admin,
+                          json={'android_auto_renew_enabled': True}).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_wechat_app_pay_gate_reads_its_own_column(gate_db):
+    """服务号微信开着不代表 App 内能直接拉起微信付款，反之亦然。"""
+    row, _ = gate_db
+    row.wechatPayPurchasesEnabled = row.realMoneyPaymentsEnabled = True
+    with pytest.raises(HTTPException) as error:
+        await availability.require_wechat_app_pay_purchases()
+    assert error.value.status_code == 403
+    row.wechatAppPayEnabled, row.wechatPayPurchasesEnabled = True, False
+    await availability.require_wechat_app_pay_purchases()
+    with pytest.raises(HTTPException):
+        await availability.require_wechat_pay_purchases()
 
 
 @pytest.mark.parametrize('deployed', [False, True])

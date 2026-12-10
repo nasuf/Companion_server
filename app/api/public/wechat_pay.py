@@ -1,15 +1,18 @@
-"""服务号 H5 微信支付的公开路由。
+"""微信支付的公开路由：服务号 H5（JSAPI）与安卓 App 内拉起微信（APP 支付）。
 
 与 `/iap/apple/*` 平行且互不影响：Apple 的验签、通知、退款路由一行不动。
+两种下单共用订单表、回调、查单与退款。
 
 两道开关都要过才能下单：
 * `WECHATPAY_ENABLED`（部署级，密钥齐备才打开）
-* `system_config.wechat_pay_purchases_enabled`（运营级，与 Apple 内购的开关分开）
+* 运营级：服务号用 `system_config.wechat_pay_purchases_enabled`，
+  App 内用 `system_config.wechat_app_pay_enabled`，与 Apple 内购的开关分开
 """
 
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
@@ -19,6 +22,7 @@ from app.api.jwt_auth import require_user
 from app.config import WECHATPAY_NOTIFY_ROUTE_PATH, settings
 from app.db import db
 from app.models.wechat_pay import (
+    WechatAppPayOrderResponse,
     WechatPayAuthorizeRequest,
     WechatPayAuthorizeResponse,
     WechatPayCatalogResponse,
@@ -39,6 +43,7 @@ from app.services.auth_security import (
     record_login_failure,
 )
 from app.services.payments.availability import (
+    require_wechat_app_pay_purchases,
     require_wechat_pay_purchases,
     wechat_pay_purchases_enabled,
 )
@@ -237,6 +242,29 @@ async def authorize_wechat_pay(
     return WechatPayAuthorizeResponse(openid_bound=True)
 
 
+async def _create_order_or_http(*, product_id: str, **kwargs: Any) -> dict[str, Any]:
+    """服务号与 App 下单共用：把下单层的异常映射成客户端约定的错误码。"""
+    try:
+        return await orders.create_order(product_id=product_id, **kwargs)
+    except WechatPayUnknownProductError as exc:
+        raise HTTPException(status_code=404, detail="unknown_product") from exc
+    except WechatPayTrialUsedError as exc:
+        raise HTTPException(status_code=409, detail="trial_already_used") from exc
+    except WechatPayConfigError as exc:
+        logger.exception("wechat pay misconfigured")
+        raise HTTPException(status_code=503, detail="wechat_pay_unavailable") from exc
+    except (
+        WechatPayUpstreamError,
+        WechatPayOrderStateError,
+        WechatPaySignatureError,
+    ) as exc:
+        logger.warning(
+            "wechat pay prepay failed",
+            extra={"event": EVT_PAYMENT_VERIFY_FAIL, "product_id": product_id},
+        )
+        raise HTTPException(status_code=502, detail="wechat_pay_prepay_failed") from exc
+
+
 @router.post(
     "/orders",
     response_model=WechatPayOrderResponse,
@@ -264,28 +292,36 @@ async def create_wechat_pay_order(
         if await accounts.conflicting_owner(user_id=user_id, openid=openid, unionid=unionid):
             _log_authorize_conflict(user_id)
             raise HTTPException(status_code=409, detail="wechat_bound_to_other_account")
-        try:
-            result = await orders.create_order(
-                user_id=user_id, product_id=data.product_id, openid=openid
-            )
-        except WechatPayUnknownProductError as exc:
-            raise HTTPException(status_code=404, detail="unknown_product") from exc
-        except WechatPayTrialUsedError as exc:
-            raise HTTPException(status_code=409, detail="trial_already_used") from exc
-        except WechatPayConfigError as exc:
-            logger.exception("wechat pay misconfigured")
-            raise HTTPException(status_code=503, detail="wechat_pay_unavailable") from exc
-        except (
-            WechatPayUpstreamError,
-            WechatPayOrderStateError,
-            WechatPaySignatureError,
-        ) as exc:
-            logger.warning(
-                "wechat pay prepay failed",
-                extra={"event": EVT_PAYMENT_VERIFY_FAIL, "product_id": data.product_id},
-            )
-            raise HTTPException(status_code=502, detail="wechat_pay_prepay_failed") from exc
+        result = await _create_order_or_http(
+            user_id=user_id, product_id=data.product_id, openid=openid
+        )
     return WechatPayOrderResponse(**result)
+
+
+@router.post(
+    "/app-orders",
+    response_model=WechatAppPayOrderResponse,
+    dependencies=[Depends(require_redis)],
+)
+async def create_wechat_app_pay_order(
+    data: WechatPayOrderRequest,
+    payload: dict = Depends(require_user),
+):
+    """安卓 App 内下单，返回 OpenSDK 拉起微信支付的参数。价格一律由服务端目录决定。
+
+    APP 支付不经过服务号，不需要 openid：权益发给 JWT 里的账号，付款的微信号是谁
+    都不影响到账，所以也不需要服务号那套绑定 / 冲突检查。
+    """
+    _require_enabled()
+    await require_wechat_app_pay_purchases()
+    user_id = str(payload["sub"])
+    await _enforce_order_rate_limit(user_id)
+
+    with bind_context(user_id=user_id):
+        result = await _create_order_or_http(
+            user_id=user_id, product_id=data.product_id, trade=orders.TRADE_APP
+        )
+    return WechatAppPayOrderResponse(**result)
 
 
 @router.get("/orders/{out_trade_no}", response_model=WechatPayOrderStatusResponse)
@@ -294,7 +330,7 @@ async def wechat_pay_order_status(
     response: Response,
     payload: dict = Depends(require_user),
 ):
-    """H5 支付后轮询。只能查自己的订单。"""
+    """H5 / App 支付后轮询。只能查自己的订单。"""
     response.headers["Cache-Control"] = "no-store"
     user_id = str(payload["sub"])
     order = await orders.find_order(out_trade_no)

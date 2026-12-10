@@ -82,11 +82,11 @@ async def test_payment_gate_upgrade_defaults_closed_and_preserves_wallet(tmp_pat
         await deploy(); await deploy()
         from app.services.payments import availability
         monkeypatch.setattr(availability, 'db', client)
-        # 安卓连续包月、支付宝开关是之后新增的列。连续包月升级后默认关闭；
-        # 支付宝默认开启（真正能否下单还要部署开关 ALIPAY_ENABLED）。
+        # 支付宝、App 内微信支付开关是之后新增的列。App 内微信支付升级后默认关闭
+        # （能否下单还要部署开关 WECHATPAY_ENABLED）；支付宝默认开启（还要 ALIPAY_ENABLED）。
         defaults = {
             'real_money_payments_enabled': False, 'wechat_pay_purchases_enabled': False,
-            'android_auto_renew_enabled': False, 'alipay_purchases_enabled': True}
+            'alipay_purchases_enabled': True, 'wechat_app_pay_enabled': False}
         assert await availability.get_payment_settings() == defaults
         for key in defaults:
             for enabled in (not defaults[key], defaults[key]):
@@ -98,7 +98,7 @@ async def test_payment_gate_upgrade_defaults_closed_and_preserves_wallet(tmp_pat
         assert await client.query_raw('SELECT * FROM user_wallets WHERE user_id=$1', user.id) == before
         row = await client.systemconfig.find_unique(where={'id': 1})
         assert row.realMoneyPaymentsEnabled is False and row.wechatPayPurchasesEnabled is False
-        assert row.androidAutoRenewEnabled is False and row.alipayPurchasesEnabled is True
+        assert row.wechatAppPayEnabled is False and row.alipayPurchasesEnabled is True
         # 语音通话全局开关同样是之后新增的列：升级后默认关闭，切换只写它自己。
         from app.services.realtime_voice import feature_gate
         monkeypatch.setattr(feature_gate, 'db', client)

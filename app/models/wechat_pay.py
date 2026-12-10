@@ -59,8 +59,26 @@ class WechatPayOrderResponse(BaseModel):
     pay_params: WechatPayParams
 
 
+class WechatAppPayParams(BaseModel):
+    """安卓 App 拉起微信支付（OpenSDK `PayReq`）的入参，字段名与微信文档一致。"""
+
+    appid: str
+    partnerid: str
+    prepayid: str
+    package: str
+    noncestr: str
+    timestamp: str
+    sign: str
+
+
+class WechatAppPayOrderResponse(BaseModel):
+    out_trade_no: str
+    amount_fen: int
+    pay_params: WechatAppPayParams
+
+
 class WechatPayOrderStatusResponse(BaseModel):
-    """H5 支付完成后轮询这个接口——以服务端查单为准，不信前端回调结果。"""
+    """H5 / App 支付完成后轮询这个接口——以服务端查单为准，不信前端回调结果。"""
 
     out_trade_no: str
     status: Literal["created", "paid", "granted", "closed", "refunded", "failed"]

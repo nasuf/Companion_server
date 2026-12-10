@@ -106,6 +106,18 @@ def _apiv3_key() -> bytes:
     return raw
 
 
+def _new_nonce() -> str:
+    return secrets.token_hex(16).upper()
+
+
+def _rsa_sign(message: str) -> str:
+    """商户私钥对签名串做 RSA-SHA256（PKCS1v15），再 base64。"""
+    signature = _load_private_key().sign(
+        message.encode("utf-8"), padding.PKCS1v15(), hashes.SHA256()
+    )
+    return base64.b64encode(signature).decode("ascii")
+
+
 def build_signature(
     *,
     method: str,
@@ -115,9 +127,7 @@ def build_signature(
     body: str,
 ) -> str:
     """APIv3 请求签名。签名串每行以 \\n 结尾，GET/DELETE 的 body 为空串。"""
-    message = f"{method}\n{url_path}\n{timestamp}\n{nonce}\n{body}\n".encode("utf-8")
-    signature = _load_private_key().sign(message, padding.PKCS1v15(), hashes.SHA256())
-    return base64.b64encode(signature).decode("ascii")
+    return _rsa_sign(f"{method}\n{url_path}\n{timestamp}\n{nonce}\n{body}\n")
 
 
 def build_authorization(*, method: str, url_path: str, body: str) -> str:
@@ -126,7 +136,7 @@ def build_authorization(*, method: str, url_path: str, body: str) -> str:
     if not mch_id or not serial_no:
         raise WechatPayConfigError("WECHATPAY_MCH_ID / WECHATPAY_CERT_SERIAL_NO 未配置")
     timestamp = str(int(time.time()))
-    nonce = secrets.token_hex(16).upper()
+    nonce = _new_nonce()
     signature = build_signature(
         method=method, url_path=url_path, timestamp=timestamp, nonce=nonce, body=body
     )
@@ -297,23 +307,36 @@ def _upstream_error(text: str) -> tuple[str | None, str | None]:
     )
 
 
-def jsapi_pay_params(prepay_id: str) -> dict[str, str]:
+def jsapi_pay_params(app_id: str, prepay_id: str) -> dict[str, str]:
     """H5 调起支付所需参数（用商户私钥对 appid/timestamp/nonce/prepay_id 签名）。"""
-    app_id = settings.wechat_h5_app_id.strip()
-    if not app_id:
-        raise WechatPayConfigError("WECHAT_H5_APP_ID 未配置")
     timestamp = str(int(time.time()))
-    nonce = secrets.token_hex(16).upper()
+    nonce = _new_nonce()
     package = f"prepay_id={prepay_id}"
-    message = f"{app_id}\n{timestamp}\n{nonce}\n{package}\n".encode("utf-8")
-    signature = _load_private_key().sign(message, padding.PKCS1v15(), hashes.SHA256())
     return {
         "appId": app_id,
         "timeStamp": timestamp,
         "nonceStr": nonce,
         "package": package,
         "signType": "RSA",
-        "paySign": base64.b64encode(signature).decode("ascii"),
+        "paySign": _rsa_sign(f"{app_id}\n{timestamp}\n{nonce}\n{package}\n"),
+    }
+
+
+def app_pay_params(app_id: str, prepay_id: str) -> dict[str, str]:
+    """安卓 App 拉起微信支付（OpenSDK PayReq）所需参数。
+
+    签名串与 JSAPI 相同（appid/timestamp/nonce/prepay_id），package 固定为 Sign=WXPay。
+    """
+    timestamp = str(int(time.time()))
+    nonce = _new_nonce()
+    return {
+        "appid": app_id,
+        "partnerid": settings.wechatpay_mch_id.strip(),
+        "prepayid": prepay_id,
+        "package": "Sign=WXPay",
+        "noncestr": nonce,
+        "timestamp": timestamp,
+        "sign": _rsa_sign(f"{app_id}\n{timestamp}\n{nonce}\n{prepay_id}\n"),
     }
 
 

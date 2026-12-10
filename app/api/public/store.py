@@ -22,10 +22,10 @@ router = APIRouter(prefix="/store", tags=["store"])
 async def get_android_store_flags(
     response: Response, payload: dict = Depends(require_user)
 ):
-    """安卓商城开关：服务号 H5 付款入口 + 支付宝付款 + 连续包月档位。iOS 不读这个接口。"""
+    """安卓商城开关：服务号 H5 付款入口 + 支付宝付款 + App 内微信支付。iOS 不读这个接口。"""
     response.headers["Cache-Control"] = "no-store"
-    # 支付宝入口只跟后台开关走：商户配置（ALIPAY_ENABLED）没就绪时也要能露出
-    # 入口供提交审核截图，此时下单返回 503，App 提示稍后重试。
+    # 支付宝 / 微信入口只跟后台开关走：商户配置（ALIPAY_ENABLED / WECHATPAY_ENABLED）
+    # 没就绪时也要能露出入口供提交审核截图，此时下单返回 503，App 提示稍后重试。
     return await get_android_store_settings()
 
 

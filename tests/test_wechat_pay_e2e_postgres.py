@@ -36,6 +36,7 @@ from app.config import settings
 
 MCH_ID = "1900000109"
 APP_ID = "wx-oa-e2e"
+MOBILE_APP_ID = "wx-mobile-e2e"
 PUB_KEY_ID = "PUB_KEY_ID_E2E0000000000000000000000000001"
 API_V3_KEY = secrets.token_hex(16)  # 32 个 ASCII 字符
 NOTIFY_URL = "https://e2e.test/api/pay/wechat/notifications"
@@ -118,8 +119,13 @@ class FakeWechatPay:
         self.calls.append((request.method, path))
         data = json.loads(body) if body else {}
 
-        if request.method == "POST" and path == "/v3/pay/transactions/jsapi":
-            assert data["appid"] == APP_ID and data["mchid"] == MCH_ID
+        if request.method == "POST" and path in ("/v3/pay/transactions/jsapi", "/v3/pay/transactions/app"):
+            # JSAPI 用服务号 appid 且必须带 payer；APP 支付用移动应用 appid、没有 payer。
+            if path.endswith("/jsapi"):
+                assert data["appid"] == APP_ID and data["payer"]["openid"]
+            else:
+                assert data["appid"] == MOBILE_APP_ID and "payer" not in data
+            assert data["mchid"] == MCH_ID
             assert data["notify_url"] == NOTIFY_URL
             datetime.fromisoformat(data["time_expire"])  # 必须是合法 RFC3339
             prepay_id = "wx" + secrets.token_hex(12)
@@ -176,16 +182,17 @@ class FakeWechatPay:
         order = self.orders[out_trade_no]
         req = order["request"]
         result = {
-            "appid": APP_ID,
+            "appid": req["appid"],
             "mchid": MCH_ID,
             "out_trade_no": out_trade_no,
             "trade_state": order["trade_state"],
-            "payer": {"openid": req["payer"]["openid"]},
+            # APP 支付下单不带 payer，微信回的是移动应用 appid 下的 openid。
+            "payer": {"openid": req["payer"]["openid"] if "payer" in req else "app-payer-openid"},
         }
         if order["trade_state"] in {"SUCCESS", "REFUND"}:
             result.update({
                 "transaction_id": order["transaction_id"],
-                "trade_type": "JSAPI",
+                "trade_type": "JSAPI" if "payer" in req else "APP",
                 "success_time": order["success_time"],
                 "amount": {
                     "total": req["amount"]["total"] if total is None else total,
@@ -392,6 +399,7 @@ async def world(monkeypatch, tmp_path):
         "wechatpay_api_v3_key": API_V3_KEY,
         "wechatpay_notify_url": NOTIFY_URL,
         "wechat_h5_app_id": APP_ID,
+        "wechat_mobile_app_id": MOBILE_APP_ID,
         "wechat_h5_app_secret": "e2e-secret",
     }.items():
         monkeypatch.setattr(settings, name, value)
@@ -406,10 +414,14 @@ async def world(monkeypatch, tmp_path):
     gate = await database.systemconfig.find_unique(where={"id": 1})
     previous_gates = {
         field: bool(getattr(gate, field, False))
-        for field in ("realMoneyPaymentsEnabled", "wechatPayPurchasesEnabled")
+        for field in ("realMoneyPaymentsEnabled", "wechatPayPurchasesEnabled", "wechatAppPayEnabled")
     }
     # 只开微信支付、Apple 内购保持关闭：整套用例同时证明两个开关互不牵连。
-    gates = {"realMoneyPaymentsEnabled": False, "wechatPayPurchasesEnabled": True}
+    gates = {
+        "realMoneyPaymentsEnabled": False,
+        "wechatPayPurchasesEnabled": True,
+        "wechatAppPayEnabled": False,
+    }
     await database.systemconfig.upsert(
         where={"id": 1}, data={"create": {"id": 1, **gates}, "update": gates}
     )
@@ -825,6 +837,56 @@ async def test_wechat_switch_is_independent_of_apple_switch(world: World):
     )
     assert resp.status_code == 403 and resp.json()["detail"] == "real_money_payments_disabled"
     assert world.wechat.orders == {}  # 一个请求都没发到微信
+
+
+async def test_android_app_pay_grants_jwt_user_without_service_account(world: World):
+    """安卓 App 内微信支付：不需要服务号 openid，按登录账号发放；有独立开关。"""
+    user = await world.wechat_login("/auth/wechat/mobile", "app:erin")
+
+    # 开关默认关：App 内下单被拒，一个请求都不发到微信。
+    resp = await world.http.post(
+        "/pay/wechat/app-orders", json={"product_id": "wx.vip.month"}, headers=world.auth(user)
+    )
+    assert resp.status_code == 403 and resp.json()["detail"] == "real_money_payments_disabled"
+    assert world.wechat.orders == {}
+
+    await world.db.systemconfig.update(where={"id": 1}, data={"wechatAppPayEnabled": True})
+    resp = await world.http.post(
+        "/pay/wechat/app-orders", json={"product_id": "wx.vip.month"}, headers=world.auth(user)
+    )
+    assert resp.status_code == 200, resp.text
+    order = resp.json()
+    params = order["pay_params"]
+    assert params["appid"] == MOBILE_APP_ID and params["partnerid"] == MCH_ID
+    assert params["package"] == "Sign=WXPay" and order["amount_fen"] == 990
+    message = (
+        f"{params['appid']}\n{params['timestamp']}\n{params['noncestr']}\n{params['prepayid']}\n"
+    ).encode()
+    world.merchant_public.verify(
+        base64.b64decode(params["sign"]), message, padding.PKCS1v15(), hashes.SHA256()
+    )
+    assert world.wechat.orders[order["out_trade_no"]]["prepay_id"] == params["prepayid"]
+    stored = await world.row(
+        "SELECT openid, user_id FROM wechat_pay_orders WHERE out_trade_no = $1", order["out_trade_no"]
+    )
+    assert stored == {"openid": None, "user_id": user}
+
+    world.wechat.pay(order["out_trade_no"])
+    resp = await world.notify(*world.wechat.payment_callback(order["out_trade_no"]))
+    assert resp.status_code == 200
+    polled = await world.status(user, order["out_trade_no"])
+    assert polled["status"] == "granted" and polled["vip_is_active"]
+
+    # 两个开关互不牵连：关掉服务号 H5，App 内照常下单；服务号那边则被拒。
+    await world.db.systemconfig.update(where={"id": 1}, data={"wechatPayPurchasesEnabled": False})
+    resp = await world.http.post(
+        "/pay/wechat/app-orders", json={"product_id": "wx.ticket.10"}, headers=world.auth(user)
+    )
+    assert resp.status_code == 200, resp.text
+    resp = await world.http.post(
+        "/pay/wechat/orders", json={"product_id": "wx.ticket.10"}, headers=world.auth(user)
+    )
+    assert resp.status_code == 403
 
 
 async def test_catalog_shows_closed_when_switch_unreadable(world: World, monkeypatch):

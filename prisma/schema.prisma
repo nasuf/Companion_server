@@ -2436,9 +2436,8 @@ model SystemConfig {
   wechatPayPurchasesEnabled Boolean @default(false) @map("wechat_pay_purchases_enabled")
   // 支付宝 APP 支付的新下单开关，与 Apple / 微信各自独立。
   alipayPurchasesEnabled Boolean @default(true) @map("alipay_purchases_enabled")
-  // 安卓端是否展示「连续包月」档位。安卓走服务号 H5 付款，没有自动续费能力，
-  // 默认隐藏；iOS 不受此开关影响（Apple 订阅照常展示）。
-  androidAutoRenewEnabled Boolean @default(false) @map("android_auto_renew_enabled")
+  // 安卓 App 内微信支付（APP 支付）的新下单开关。关闭时安卓回到服务号付款引导。
+  wechatAppPayEnabled Boolean @default(false) @map("wechat_app_pay_enabled")
   // 聊天加号面板「语音通话」全局开关 (iOS 与安卓同时生效, 实时生效)。默认关闭;
   // 关闭时客户端不显示入口, /ws/voice 也拒绝建立新通话。
   voiceCallEnabled Boolean @default(false) @map("voice_call_enabled")

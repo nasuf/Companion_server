@@ -19,7 +19,7 @@ _FIELDS = {
     "real_money_payments_enabled": "realMoneyPaymentsEnabled",
     "wechat_pay_purchases_enabled": "wechatPayPurchasesEnabled",
     "alipay_purchases_enabled": "alipayPurchasesEnabled",
-    "android_auto_renew_enabled": "androidAutoRenewEnabled",
+    "wechat_app_pay_enabled": "wechatAppPayEnabled",
 }
 # 与 schema 默认值一致：system_config 行还没建时也按默认开启处理。
 _DEFAULT_ON = {"alipay_purchases_enabled": True}
@@ -43,12 +43,12 @@ async def get_apple_purchase_settings() -> dict[str, bool]:
 
 
 async def get_android_store_settings() -> dict[str, bool]:
-    """安卓商城要的开关，一次读完：服务号 H5 付款、支付宝付款、连续包月档位。"""
+    """安卓商城要的开关，一次读完：服务号 H5 付款、支付宝付款、App 内微信支付。"""
     settings = await get_payment_settings()
     return {
         "wechat_pay_purchases_enabled": settings["wechat_pay_purchases_enabled"],
         "alipay_purchases_enabled": settings["alipay_purchases_enabled"],
-        "android_auto_renew_enabled": settings["android_auto_renew_enabled"],
+        "wechat_app_pay_enabled": settings["wechat_app_pay_enabled"],
     }
 
 
@@ -79,6 +79,16 @@ async def require_wechat_pay_purchases() -> None:
     # Same error code as the Apple gate: the H5 store already shows it as
     # "支付暂未开放", and the user does not care which switch is closed.
     if not await wechat_pay_purchases_enabled():
+        raise HTTPException(403, "real_money_payments_disabled")
+
+
+async def wechat_app_pay_enabled() -> bool:
+    return (await get_payment_settings())["wechat_app_pay_enabled"]
+
+
+async def require_wechat_app_pay_purchases() -> None:
+    # 与服务号开关各管各的：服务号商城开着不代表 App 内可以直接拉起微信付款。
+    if not await wechat_app_pay_enabled():
         raise HTTPException(403, "real_money_payments_disabled")
 
 

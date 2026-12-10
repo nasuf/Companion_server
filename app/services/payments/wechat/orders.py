@@ -19,6 +19,7 @@ from app.observability.events import EVT_PAYMENT_GRANT
 from app.services import wallet
 from app.services.payments.wechat import catalog, transport
 from app.services.payments.wechat.errors import (
+    WechatPayConfigError,
     WechatPayOrderStateError,
     WechatPayTrialUsedError,
     WechatPayUnknownProductError,
@@ -48,7 +49,15 @@ ORDER_TTL_MINUTES = 15
 
 _CST = timezone(timedelta(hours=8))
 
-_JSAPI_PATH = "/v3/pay/transactions/jsapi"
+# 两种下单渠道共用订单表、回调、查单、退款与对账，只有下单接口和调起参数不同：
+# jsapi = 服务号 H5（付款人 openid 属于服务号 appid）；
+# app = 安卓 App 内拉起微信（移动应用 appid，不需要 openid，权益发给下单时的账号）。
+TRADE_JSAPI = "jsapi"
+TRADE_APP = "app"
+_PREPAY_PATHS = {
+    TRADE_JSAPI: "/v3/pay/transactions/jsapi",
+    TRADE_APP: "/v3/pay/transactions/app",
+}
 
 
 def _field(row: Any, name: str, default: Any = None) -> Any:
@@ -109,14 +118,32 @@ def _time_expire() -> str:
     return expire.replace(microsecond=0).isoformat()
 
 
+def _app_id(trade: str) -> str:
+    """下单、调起签名共用的 appid：服务号或移动应用，未配置即配置错误。"""
+    if trade == TRADE_APP:
+        name, app_id = "WECHAT_MOBILE_APP_ID", settings.wechat_mobile_app_id
+    else:
+        name, app_id = "WECHAT_H5_APP_ID", settings.wechat_h5_app_id
+    if not app_id.strip():
+        raise WechatPayConfigError(f"{name} 未配置")
+    return app_id.strip()
+
+
 async def create_order(
-    *, user_id: str, product_id: str, openid: str
+    *,
+    user_id: str,
+    product_id: str,
+    openid: str | None = None,
+    trade: str = TRADE_JSAPI,
 ) -> dict[str, Any]:
-    """下单：服务端定价 → 落 created 订单 → 调微信 JSAPI → 回 H5 调起参数。
+    """下单：服务端定价 → 落 created 订单 → 调微信下单 → 回调起参数。
 
     订单先落库再调微信：微信调用失败时订单留在 `created`，由关单 cron 收尾，
-    不会出现"用户付了款但我方没有订单"的情况。
+    不会出现"用户付了款但我方没有订单"的情况。`trade` 见 `_PREPAY_PATHS`；
+    jsapi 必须带服务号 openid，app 不带。
     """
+    if trade not in _PREPAY_PATHS or (trade == TRADE_JSAPI) != (openid is not None):
+        raise ValueError(f"invalid wechat pay trade: {trade}")
     product = catalog.product_for(product_id)
     if product is None:
         raise WechatPayUnknownProductError(product_id)
@@ -124,8 +151,8 @@ async def create_order(
     if is_trial and await _trial_unavailable(user_id):
         raise WechatPayTrialUsedError("体验价每个账号仅限一次")
 
+    app_id = _app_id(trade)
     await wallet.ensure_wallet(user_id)
-    app_id = settings.wechat_h5_app_id.strip()
     mch_id = settings.wechatpay_mch_id.strip()
     out_trade_no = _new_out_trade_no()
 
@@ -158,11 +185,12 @@ async def create_order(
         "notify_url": settings.wechatpay_notify_url.strip(),
         "time_expire": _time_expire(),
         "amount": {"total": product.price_fen, "currency": "CNY"},
-        "payer": {"openid": openid},
     }
+    if openid is not None:
+        body["payer"] = {"openid": openid}
 
     try:
-        response = await transport.request("POST", _JSAPI_PATH, body=body)
+        response = await transport.request("POST", _PREPAY_PATHS[trade], body=body)
     except WechatPayUpstreamError as exc:
         if exc.status_code is not None and 400 <= exc.status_code < 500:
             # 微信明确拒绝下单：微信侧没有这笔单、也没有 prepay_id，不可能被支付，
@@ -175,13 +203,13 @@ async def create_order(
                 WHERE out_trade_no = $1 AND status = 'created'
                 """,
                 out_trade_no,
-                f"jsapi_prepay_rejected: {exc.code or exc.status_code}"[:200],
+                f"{trade}_prepay_rejected: {exc.code or exc.status_code}"[:200],
             )
         else:
-            await _mark_prepay_failed(out_trade_no)
+            await _mark_prepay_failed(out_trade_no, trade)
         raise
     except Exception:
-        await _mark_prepay_failed(out_trade_no)
+        await _mark_prepay_failed(out_trade_no, trade)
         raise
 
     prepay_id = response.get("prepay_id")
@@ -214,25 +242,32 @@ async def create_order(
             "user_id": user_id,
             "out_trade_no": out_trade_no,
             "product_id": product.product_id,
+            "trade": trade,
         },
+    )
+    pay_params = (
+        transport.app_pay_params(app_id, prepay_id)
+        if trade == TRADE_APP
+        else transport.jsapi_pay_params(app_id, prepay_id)
     )
     return {
         "out_trade_no": out_trade_no,
         "amount_fen": product.price_fen,
-        "pay_params": transport.jsapi_pay_params(prepay_id),
+        "pay_params": pay_params,
     }
 
 
-async def _mark_prepay_failed(out_trade_no: str) -> None:
+async def _mark_prepay_failed(out_trade_no: str, trade: str) -> None:
     """结果不确定（超时、5xx、应答验签失败）：订单停在 created，由对账 cron 查单收尾；
     用户重新点购买会得到新订单。"""
     await db.execute_raw(
         """
         UPDATE wechat_pay_orders
-        SET fail_reason = 'jsapi_prepay_failed', updated_at = CURRENT_TIMESTAMP
+        SET fail_reason = $2, updated_at = CURRENT_TIMESTAMP
         WHERE out_trade_no = $1 AND status = 'created'
         """,
         out_trade_no,
+        f"{trade}_prepay_failed",
     )
 
 

@@ -22,9 +22,9 @@ class AndroidStoreSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     wechat_pay_purchases_enabled: StrictBool
-    android_auto_renew_enabled: StrictBool
-    # 旧版安卓客户端不认这个字段，默认关闭即按「只有微信」展示。
+    # 旧版安卓客户端不认这两个字段，默认关闭即按「只有服务号微信」展示。
     alipay_purchases_enabled: StrictBool = False
+    wechat_app_pay_enabled: StrictBool = False
 
 
 class AdminPaymentSettings(BaseModel):
@@ -33,7 +33,7 @@ class AdminPaymentSettings(BaseModel):
     real_money_payments_enabled: StrictBool  # Apple 内购
     wechat_pay_purchases_enabled: StrictBool  # 服务号 H5 微信支付
     alipay_purchases_enabled: StrictBool  # 支付宝 APP 支付
-    android_auto_renew_enabled: StrictBool  # 安卓是否展示连续包月
+    wechat_app_pay_enabled: StrictBool  # 安卓 App 内微信支付
 
 
 class AdminPaymentSettingsUpdate(BaseModel):
@@ -47,7 +47,7 @@ class AdminPaymentSettingsUpdate(BaseModel):
     real_money_payments_enabled: StrictBool | None = None
     wechat_pay_purchases_enabled: StrictBool | None = None
     alipay_purchases_enabled: StrictBool | None = None
-    android_auto_renew_enabled: StrictBool | None = None
+    wechat_app_pay_enabled: StrictBool | None = None
 
     @model_validator(mode="before")
     @classmethod
