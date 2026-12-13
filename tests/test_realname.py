@@ -79,8 +79,12 @@ def store(monkeypatch, settings):
     async def find_first(*, where):
         return SimpleNamespace(id="p") if where["userId"] in phones else None
 
+    async def find_user(*, where):
+        return SimpleNamespace(role="admin" if where["id"] == "admin" else "user")
+
     db = SimpleNamespace(query_raw=query_raw, execute_raw=execute_raw,
-                         authidentity=SimpleNamespace(find_first=find_first))
+                         authidentity=SimpleNamespace(find_first=find_first),
+                         user=SimpleNamespace(find_unique=find_user))
     monkeypatch.setattr(realname, "db", db)
     monkeypatch.setattr("app.redis_client.get_redis", AsyncMock(return_value=redis))
     monkeypatch.setattr(realname, "_today", lambda: date(2026, 11, 12))
@@ -115,15 +119,17 @@ def test_required_steps_per_mode():
 
 
 @pytest.mark.asyncio
-async def test_admin_not_exempt_and_off_mode_never_blocked(store, settings, monkeypatch):
-    # 管理员与普通用户同一套门槛 (2026-12-13 取消管理员豁免)
-    assert await realname.chat_block_reason("admin") == "phone"
+async def test_admin_and_off_mode_never_blocked(store, settings, monkeypatch):
+    assert await realname.chat_block_reason("nobody", role="admin") is None
+    # 后台任务不带角色时自己查: 管理员照样豁免
+    assert await realname.chat_block_reason("admin") is None
     assert await realname.chat_block_reason("nobody") == "phone"
-    # 指定名单模式: 名单内要实名, 名单外 (含管理员) 按 off 处理
+    # 被明确加进名单的管理员照样要实名; 名单外的管理员不受影响
     listed = realname.Policy("id_card", "users", frozenset({"admin"}), "admin")
     monkeypatch.setattr(realname, "policy", lambda: listed)
+    assert await realname.chat_block_reason("admin", role="admin") == "phone"
     assert await realname.chat_block_reason("admin") == "phone"
-    assert await realname.chat_block_reason("other-admin") is None
+    assert await realname.chat_block_reason("other-admin", role="admin") is None
     monkeypatch.undo()
     monkeypatch.setattr(settings, "realname_mode", "off")
     assert await realname.chat_block_reason("nobody") is None
