@@ -94,7 +94,7 @@ async def _build_auth_response(user, token: str) -> AuthResponse:
     # 冷静期内任何一次登录 (含恢复会话) 都撤销注销申请
     deletion_cancelled = await account_deletion.cancel_on_login(user)
     phone, wechat_bound, wechat_nickname = await get_identity_summary(user.id)
-    realname_state = await realname.load_state(user.id, role=user.role)
+    realname_state = await realname.load_state(user.id)
     workspace = await get_active_workspace(user_id=user.id)
     agent = None
     conversation = None
@@ -757,7 +757,7 @@ async def realname_status(payload: dict = Depends(require_user)):
     """当前实名门槛状态; 客户端据此决定跳转绑定手机号 / 实名 / 未成年拦截页。"""
     from app.services.identity import realname
 
-    state = await realname.load_state(payload["sub"], role=payload.get("role"))
+    state = await realname.load_state(payload["sub"])
     return {"mode": state.mode, "status": state.status, "required": state.required,
             "record": await realname.record_of(payload["sub"])}
 
@@ -779,7 +779,7 @@ async def realname_verify(data: RealnameVerifyRequest, request: Request,
         raise HTTPException(status_code=code, detail=detail) from None
     audit_auth_request_event("realname_verify_" + result, request, user_id=payload["sub"],
                              outcome=result)
-    state = await realname.load_state(payload["sub"], role=payload.get("role"))
+    state = await realname.load_state(payload["sub"])
     return {"mode": state.mode, "status": state.status, "required": state.required}
 
 

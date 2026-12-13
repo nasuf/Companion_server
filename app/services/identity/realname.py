@@ -9,7 +9,7 @@
   mode  off 不拦 / phone 只要求短信验证过的手机号 / id_card 手机号 + 核验通过且成年
   scope all 全部用户 / users 只对 user_ids 名单里的账号生效 (内测期先在新版 App 上试,
         旧版 App 用户不受影响)
-管理员豁免。
+管理员账号与普通用户同一套门槛, 没有豁免 (2026-12-13 用户决定取消管理员豁免)。
 
 存储 (2026-11-12 用户决定全部入库, 仅用于内部用户分析; 仅限核验通过的成年人,
 判定未成年的账号只保留证件摘要与锁定状态): 证件号解析出的出生日期、
@@ -241,22 +241,13 @@ def _today() -> date:
     return datetime.now(ZoneInfo(settings.schedule_timezone)).date()
 
 
-async def load_state(user_id: str, *, role: str | None = None) -> RealnameState:
-    """role=None (后台任务, 如主动消息) 时自己查角色。
-
-    开关只对指定用户生效时, 名单外的用户按 off 处理 —— 旧版 App 用户不受影响。
-    管理员在「全部用户」下豁免; 被明确加进名单的管理员照样要实名 (用于内部真机走查)。"""
+async def load_state(user_id: str) -> RealnameState:
+    """开关只对指定用户生效时, 名单外的用户按 off 处理 —— 旧版 App 用户不受影响。
+    管理员不豁免: 与普通用户走同一套门槛。"""
     current_policy = policy()
     current = current_policy.mode
     if not current_policy.applies_to(user_id):
         return RealnameState("off", True, None)
-    listed = current_policy.scope == "users"
-    if role == "admin" and not listed:
-        return RealnameState("off", True, None)
-    if role is None and not listed:
-        user = await db.user.find_unique(where={"id": user_id})
-        if user is not None and user.role == "admin":
-            return RealnameState("off", True, None)
     from app.services.phone_auth import PHONE_PROVIDER
 
     phone = await db.authidentity.find_first(where={"userId": user_id, "provider": PHONE_PROVIDER})
@@ -268,9 +259,9 @@ async def load_state(user_id: str, *, role: str | None = None) -> RealnameState:
     return RealnameState(current, phone is not None, status)
 
 
-async def chat_block_reason(user_id: str, *, role: str | None = None) -> str | None:
+async def chat_block_reason(user_id: str) -> str | None:
     """None = allowed to chat; otherwise the first missing step (phone / id_card / minor_blocked)."""
-    required = (await load_state(user_id, role=role)).required
+    required = (await load_state(user_id)).required
     return required[0] if required else None
 
 

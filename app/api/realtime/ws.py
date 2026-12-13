@@ -909,7 +909,7 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: str):
         await websocket.close(code=4401, reason="session_expired")
         return
     from app.services.identity import realname
-    if await realname.chat_block_reason(user_id, role=principal.role):
+    if await realname.chat_block_reason(user_id):
         await websocket.close(code=4403, reason="realname_required")
         return
 
@@ -1018,7 +1018,7 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: str):
 
                 elif msg_type == "message":
                     # 连接建立后门槛才变 (后台重置实名 / 加进名单): 每条消息都要再查一次
-                    if await realname.chat_block_reason(user_id, role=principal.role):
+                    if await realname.chat_block_reason(user_id):
                         await websocket.close(code=4403, reason="realname_required")
                         break
                     payload = raw.get("data") or {}

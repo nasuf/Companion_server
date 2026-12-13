@@ -119,7 +119,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         await websocket.close(code=4401, reason="authentication_required")
         return
     from app.services.identity import realname
-    if await realname.chat_block_reason(principal.user_id, role=principal.role):
+    if await realname.chat_block_reason(principal.user_id):
         await websocket.close(code=4403, reason="realname_required")
         return
     # 全局开关关闭时不建立新通话：旧版客户端仍可能有入口，服务端是最后一道闸。

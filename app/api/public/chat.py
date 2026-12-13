@@ -88,7 +88,7 @@ async def require_realname(user: dict) -> None:
     """实名门槛 (services/identity/realname.py); 403 detail 带缺的步骤供客户端跳转。"""
     from app.services.identity import realname
 
-    reason = await realname.chat_block_reason(str(user.get("sub")), role=user.get("role"))
+    reason = await realname.chat_block_reason(str(user.get("sub")))
     if reason:
         raise HTTPException(status_code=403, detail={
             "reason": "realname_required", "step": reason,
