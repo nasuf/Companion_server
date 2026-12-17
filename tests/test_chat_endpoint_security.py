@@ -236,3 +236,17 @@ def test_history_remains_readable_when_redis_unavailable(secured_chat, auth_head
     from app.api import deps
     monkeypatch.setattr(deps, "is_redis_healthy", lambda: False)
     assert _request(secured_chat, "history", auth_header("owner")).status_code == 200
+
+
+def test_ai_relay_blocked_user_is_rejected_before_business(secured_chat, auth_header, monkeypatch):
+    from app.services.authenticity import chat_block
+
+    async def blocked(user_id, *, role=None):
+        raise chat_block.ChatBlocked({"user_id": user_id, "reason": "ai_relay"})
+
+    monkeypatch.setattr(chat_block, "require_not_blocked", blocked)
+    response = _request(secured_chat, "chat", auth_header("owner"))
+    assert response.status_code == 403
+    assert response.json()["detail"]["reason"] == "ai_relay_blocked"
+    assert response.json()["detail"]["message"] == "检测到异常使用，已暂停服务"
+    _no_business(secured_chat)
