@@ -155,6 +155,14 @@ async def chat(conversation_id: str, data: ChatRequest, user: dict = Depends(req
         raise HTTPException(status_code=403, detail="Conversation agent owner mismatch")
     await require_realname(user)
 
+    from app.services.authenticity.chat_block import ChatBlocked, require_not_blocked
+
+    try:  # AI 代聊封禁: 在排队和调模型之前拦掉, 不花 token
+        await require_not_blocked(str(user.get("sub")), role=user.get("role"))
+    except ChatBlocked:
+        raise HTTPException(status_code=403, detail={
+            "reason": "ai_relay_blocked", "message": "检测到异常使用，已暂停服务"}) from None
+
     # 阻断: agent 还在初始化中（人生经历生成未完成）
     if conv.agent and conv.agent.status == "provisioning":
         raise HTTPException(

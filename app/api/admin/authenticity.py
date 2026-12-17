@@ -5,12 +5,12 @@ text; message bodies are reduced to lengths and punctuation flags in SQL.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from app.api.admin.users import _utc_iso
 from app.api.jwt_auth import require_admin_jwt
 from app.db import db
-from app.services.authenticity import scoring
+from app.services.authenticity import chat_block, scoring
 
 router = APIRouter(prefix="/admin-api/users", tags=["admin-users"])
 
@@ -24,6 +24,47 @@ def _user_summary(row: dict) -> dict:
         "messages": int(row.get("messages") or 0),
         "last_message_at": _utc_iso(row.get("last_message_at")),
     }
+
+
+def _block_summary(row: dict) -> dict:
+    return {
+        "user_id": row["user_id"],
+        "reason": row["reason"],
+        "source": row["source"],
+        "note": row.get("note"),
+        "probability": row.get("probability"),
+        "created_by": row.get("created_by"),
+        "created_at": _utc_iso(row.get("created_at")),
+    }
+
+
+@router.get("/chat-block")
+async def chat_block_list(_: dict = Depends(require_admin_jwt)):
+    return {"items": [_block_summary(r) for r in await chat_block.list_blocks()]}
+
+
+@router.put("/{user_id}/chat-block")
+async def chat_block_set(
+    user_id: str,
+    admin: dict = Depends(require_admin_jwt),
+    note: str | None = Body(None, embed=True),
+    probability: float | None = Body(None, embed=True),
+):
+    try:
+        row = await chat_block.block(
+            user_id, source="manual", note=note, probability=probability,
+            created_by=str(admin.get("sub") or admin.get("id") or "") or None)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="User not found") from None
+    return _block_summary(row)
+
+
+@router.delete("/{user_id}/chat-block")
+async def chat_block_clear(user_id: str, _: dict = Depends(require_admin_jwt)):
+    removed = await chat_block.unblock(user_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="User is not blocked")
+    return {"user_id": user_id, "blocked": False}
 
 
 @router.get("/authenticity")
@@ -57,6 +98,7 @@ async def user_authenticity(
     row = next((r for r in rows if r["user_id"] == user_id), None)
     assessed = scoring.assess(row) if row else {
         "probability": None, "verdict": "insufficient", "contributions": []}
+    block_row = await chat_block.get_block(user_id)
     networks = await db.query_raw(
         """SELECT o.ip_prefix, o.country, o.province, o.city, o.isp, o.network_kind, o.client_kind,
                   o.user_agent, o.source, o.hits, o.first_seen_at, o.last_seen_at,
@@ -80,6 +122,7 @@ async def user_authenticity(
         "model_version": scoring.MODEL_VERSION,
         "user": _user_summary(row) if row else {"user_id": user_id, "messages": 0},
         **assessed,
+        "chat_block": _block_summary(block_row) if block_row else None,
         "reference": scoring.reference_ranges(rows, exclude=user_id),
         "networks": [
             {k: n[k] for k in ("ip_prefix", "country", "province", "city", "isp", "network_kind",

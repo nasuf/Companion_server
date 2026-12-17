@@ -205,6 +205,14 @@ async def receive_client_chat(
     client_supports_voice: bool = False, database=None, prepare=None,
 ) -> AcceptedChatMessage:
     """No accepted response escapes a failed commit; never submit a Redis job."""
+    from app.services.authenticity import chat_block
+
+    if await chat_block.is_blocked(actor_user_id):
+        # 和 conversation_access_denied 走同一个 403: 不单独暴露"被封"这个新类型,
+        # 客户端已有处理。这里复用通用 403, 不带区分文案。
+        from app.services.runtime.execution_scope import ExecutionScopeUnavailable
+
+        raise ExecutionScopeUnavailable()
     incoming = parse_client_chat_input(payload)
     scope = await bind_conversation_scope(actor_user_id=actor_user_id,
                                           conversation_id=conversation_id, database=database)

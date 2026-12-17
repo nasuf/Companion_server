@@ -205,3 +205,25 @@ def test_http_rejects_non_boolean_confirmation_before_business(secured_chat,auth
     response=secured_chat.client.post('/chat/conv-1',json={"message":"synthetic","paid_confirmed":value},headers=auth_header("owner"))
     assert response.status_code==422
     secured_chat.db.message.create.assert_not_called()
+
+
+async def test_blocked_user_is_rejected_before_any_chat_work(monkeypatch):
+    """AI 代聊封禁: 在绑定 scope / 排队 / 调模型之前拦掉, 走通用 403。"""
+    from app.services.authenticity import chat_block
+    monkeypatch.setattr(chat_block, "is_blocked", AsyncMock(return_value=True))
+    bind = AsyncMock()
+    monkeypatch.setattr(entry, "bind_conversation_scope", bind)
+    with pytest.raises(ExecutionScopeUnavailable):
+        await entry.receive_client_chat(
+            actor_user_id="actor", conversation_id="conv",
+            payload={"client_id": "id", "message": "synthetic"})
+    bind.assert_not_called()  # 连 scope 都不绑定, 不产生任何聊天工作
+
+
+async def test_blocked_user_socket_closes_without_ack(monkeypatch):
+    from app.services.authenticity import chat_block
+    monkeypatch.setattr(chat_block, "is_blocked", AsyncMock(return_value=True))
+    ws = SimpleNamespace(send_json=AsyncMock(), close=AsyncMock())
+    await entry.handle_sql_chat_frame(ws, "actor", "conv", {"client_id": "id", "message": "synthetic"})
+    ws.close.assert_awaited_once_with(code=4403, reason="conversation_access_denied")
+    ws.send_json.assert_not_called()
