@@ -485,6 +485,14 @@ async def test_seller_mismatch_is_rejected(world: World):
     assert row == {"status": "failed", "fail_reason": "seller_id_mismatch"}
 
 
+async def test_trial_off_sale_is_rejected(world: World):
+    """¥1 体验下架：旧版 App 直接下体验单也 409，不建单。"""
+    user = await world.make_user()
+    await world.order(user, "ali.vip.trial", expect=409)
+    count = await world.row("SELECT count(*)::int AS n FROM alipay_orders WHERE user_id = $1", user)
+    assert count["n"] == 0
+
+
 async def test_trial_is_once_per_account_even_with_two_open_orders(world: World, trial_on_sale):
     user = await world.make_user()
     first = await world.order(user, "ali.vip.trial")
