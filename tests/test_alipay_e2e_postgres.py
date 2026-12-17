@@ -263,6 +263,14 @@ class World:
 
 
 @pytest.fixture
+def trial_on_sale(monkeypatch):
+    """¥1 体验已下架 (VIP_TRIAL_ON_SALE=False)；限购与发放复核的逻辑保留，测试时临时上架。"""
+    from app.services import wallet as wallet_service
+
+    monkeypatch.setattr(wallet_service, "VIP_TRIAL_ON_SALE", True)
+
+
+@pytest.fixture
 async def world(monkeypatch, tmp_path):
     url = os.environ.get("PROACTIVE_E2E_DATABASE_URL", "")
     redis_url = os.environ.get("PROACTIVE_E2E_REDIS_URL", "")
@@ -477,7 +485,7 @@ async def test_seller_mismatch_is_rejected(world: World):
     assert row == {"status": "failed", "fail_reason": "seller_id_mismatch"}
 
 
-async def test_trial_is_once_per_account_even_with_two_open_orders(world: World):
+async def test_trial_is_once_per_account_even_with_two_open_orders(world: World, trial_on_sale):
     user = await world.make_user()
     first = await world.order(user, "ali.vip.trial")
     second = await world.order(user, "ali.vip.trial")  # 先下两单再分别付款
@@ -498,7 +506,7 @@ async def test_trial_is_once_per_account_even_with_two_open_orders(world: World)
     await world.order(user, "ali.vip.trial", expect=409)
 
 
-async def test_trial_paid_after_becoming_vip_elsewhere_is_not_granted(world: World):
+async def test_trial_paid_after_becoming_vip_elsewhere_is_not_granted(world: World, trial_on_sale):
     """下体验单时还不是会员，付款前在别的渠道买了会员：结算按下单同一判据拒发。"""
     user = await world.make_user()
     order = await world.order(user, "ali.vip.trial")
@@ -768,7 +776,7 @@ async def test_merchant_platform_refund_notification_revokes_membership(world: W
     assert world.alipay.refunds == {}, "全程没有调用退款接口"
 
 
-async def test_admin_order_detail_and_exception_summary(world: World):
+async def test_admin_order_detail_and_exception_summary(world: World, trial_on_sale):
     """后台能看到一笔钱的完整经过，以及需要人工处理的异常。"""
     user = await world.make_user()
     admin = await world.make_user(role="admin")

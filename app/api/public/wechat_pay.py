@@ -144,7 +144,7 @@ async def wechat_pay_catalog(response: Response, payload: dict = Depends(require
             enabled = False
 
     snapshot = await wallet.full_wallet(user_id)
-    # 与 App 一致：会员期内显示但不可买（到期后可买）；体验过就不再出现。
+    # 与 App 一致：会员期内显示但不可买（到期后可买）；体验过或已下架就不再出现。
     trial_available = bool(snapshot.get("vip_trial_available"))
     trial_used = bool(snapshot.get("vip_trial_used"))
 
@@ -160,7 +160,7 @@ async def wechat_pay_catalog(response: Response, payload: dict = Depends(require
         openid_bound=openid_bound,
         vip_plans=[_item(product) for product in catalog.VIP_PRODUCTS],
         trial=None
-        if trial_used
+        if trial_used or not wallet.VIP_TRIAL_ON_SALE
         else _item(
             catalog.TRIAL_PRODUCT,
             purchasable=trial_available,

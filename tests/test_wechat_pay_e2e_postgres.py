@@ -351,6 +351,14 @@ def _fake_oauth(prefix: str):
 
 
 @pytest.fixture
+def trial_on_sale(monkeypatch):
+    """¥1 体验已下架 (VIP_TRIAL_ON_SALE=False)；限购与发放复核的逻辑保留，测试时临时上架。"""
+    from app.services import wallet as wallet_service
+
+    monkeypatch.setattr(wallet_service, "VIP_TRIAL_ON_SALE", True)
+
+
+@pytest.fixture
 async def world(monkeypatch, tmp_path):
     url = os.environ.get("PROACTIVE_E2E_DATABASE_URL", "")
     redis_url = os.environ.get("PROACTIVE_E2E_REDIS_URL", "")
@@ -677,7 +685,7 @@ async def test_reconcile_recovers_lost_callbacks_and_closes_unpaid(world: World)
     assert int(ledger["delta"]) == -500
 
 
-async def test_trial_is_granted_once_even_if_two_orders_are_paid(world: World):
+async def test_trial_is_granted_once_even_if_two_orders_are_paid(world: World, trial_on_sale):
     user = await world.wechat_login("/auth/wechat/h5", "oa:frank")
     catalog = (await world.http.get("/pay/wechat/catalog", headers=world.auth(user))).json()
     assert catalog["trial"]["product_id"] == "wx.vip.trial" and catalog["trial"]["purchasable"]
@@ -702,7 +710,18 @@ async def test_trial_is_granted_once_even_if_two_orders_are_paid(world: World):
     assert catalog["trial"] is None
 
 
-async def test_trial_shows_locked_while_vip_and_opens_after_expiry(world: World):
+async def test_trial_off_sale_is_hidden_and_rejected(world: World):
+    """¥1 体验下架：H5 会员 tab 不再出现，旧版 App 直接下单也 409。"""
+    user = await world.wechat_login("/auth/wechat/h5", "oa:heidi")
+    catalog = (await world.http.get("/pay/wechat/catalog", headers=world.auth(user))).json()
+    assert catalog["trial"] is None
+    resp = await world.http.post(
+        "/pay/wechat/orders", json={"product_id": "wx.vip.trial"}, headers=world.auth(user)
+    )
+    assert resp.status_code == 409 and resp.json()["detail"] == "trial_already_used"
+
+
+async def test_trial_shows_locked_while_vip_and_opens_after_expiry(world: World, trial_on_sale):
     """与 App 一致：会员期内显示但不可买，会员到期后（没体验过）可以买。"""
     user = await world.wechat_login("/auth/wechat/h5", "oa:grace")
     await world.http.get("/pay/wechat/catalog", headers=world.auth(user))  # 建钱包行

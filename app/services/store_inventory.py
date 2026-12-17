@@ -149,7 +149,7 @@ async def get_catalog(user_id: str) -> dict[str, Any]:
     row = rows[0] if rows else {}
     return catalog_payload(
         is_vip=wallet.is_vip_from_row(row),
-        vip_trial_available=wallet.vip_trial_available_from_row(row),
+        vip_trial_available=wallet.vip_trial_purchasable_from_row(row),
     )
 
 

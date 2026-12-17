@@ -63,10 +63,22 @@ def is_vip_from_row(row: Any) -> bool:
     return until > datetime.now(timezone.utc)
 
 
+# ¥1 月度 VIP 体验已下架 (2026-12-17)：所有渠道不再接受新的购买。旧版 App 仍会
+# 展示体验卡，靠下面的 purchasable 判据在下单 / 拉起 StoreKit 之前拦下。
+# 已付款订单的发放复核仍用 vip_trial_available_from_row，不受影响。
+VIP_TRIAL_ON_SALE = False
+
+
 def vip_trial_available_from_row(row: Any) -> bool:
+    """账号是否还符合体验资格（没用过且不在会员期内）。付款后的发放复核用它。"""
     if bool(_field(row, "vip_trial_used", False)):
         return False
     return not is_vip_from_row(row)
+
+
+def vip_trial_purchasable_from_row(row: Any) -> bool:
+    """现在能否发起新的体验购买：在售且符合资格。展示与下单前检查用它。"""
+    return VIP_TRIAL_ON_SALE and vip_trial_available_from_row(row)
 
 
 def ticket_subunits(amount: float) -> int:
@@ -387,7 +399,7 @@ async def full_wallet(user_id: str, *, client: Any | None = None) -> dict[str, A
         "spendable_tickets": balance["gift_ticket_balance"] + balance["ticket_balance"],
         "is_vip": is_vip_from_row(row),
         "vip_until": _iso(_field(row, "vip_until")) or None,
-        "vip_trial_available": vip_trial_available_from_row(row),
+        "vip_trial_available": vip_trial_purchasable_from_row(row),
         "vip_trial_used": bool(_field(row, "vip_trial_used", False)),
         "vip_last_grant_at": _iso(_field(row, "vip_last_grant_at")) or None,
     }

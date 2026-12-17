@@ -39,8 +39,8 @@ async def authorize_new_purchase(
     # A fresh database read immediately before calling StoreKit. Verification,
     # restoration and notifications below must still honour paid transactions.
     settings = await require_real_money_payments()
-    # ¥1 体验账号终身限购 1 次（两个渠道共用一个标记），会员期内也不卖。必须在
-    # 拉起 StoreKit 之前拦下：Apple 扣款后服务端没法替用户退款。
+    # ¥1 体验已下架；在售时账号终身限购 1 次（两个渠道共用一个标记），会员期内
+    # 也不卖。必须在拉起 StoreKit 之前拦下：Apple 扣款后服务端没法替用户退款。
     if data is not None and data.product_id == catalog.TRIAL_PRODUCT_ID:
         snapshot = await wallet.full_wallet(str(payload["sub"]))
         if not snapshot.get("vip_trial_available"):

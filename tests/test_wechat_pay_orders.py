@@ -348,6 +348,19 @@ async def test_create_order_rejects_unknown_product(monkeypatch, no_side_effects
         )
 
 
+async def test_create_order_rejects_trial_while_off_sale(monkeypatch, no_side_effects):
+    """¥1 体验已下架：从没体验过的账号下单也拒绝，旧版 App 不能再买。"""
+    from app.services.payments.wechat.errors import WechatPayTrialUsedError
+
+    monkeypatch.setattr(
+        orders, "db", _FakeDb(_FakeTx([]), rows=[[{"vip_trial_used": False, "vip_until": None}]])
+    )
+    with pytest.raises(WechatPayTrialUsedError):
+        await orders.create_order(
+            user_id="user-1", product_id=catalog.TRIAL_PRODUCT_ID, openid="o-1"
+        )
+
+
 async def test_create_order_blocks_second_trial(monkeypatch, no_side_effects):
     from app.services.payments.wechat.errors import WechatPayTrialUsedError
 

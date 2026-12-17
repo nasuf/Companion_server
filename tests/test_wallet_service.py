@@ -345,3 +345,14 @@ async def test_achievement_sync_rolls_back_wallet_when_ledger_write_fails(
     assert fake_db.point_balance == 0
     assert fake_db.achievement_points_synced == 0
     assert fake_db.ledger_synced == 0
+
+
+def test_vip_trial_off_sale_keeps_eligibility_but_blocks_purchase(monkeypatch):
+    """¥1 体验下架：资格判据（付款后发放复核用）不变，新的购买一律不可发起。"""
+    fresh = {"vip_trial_used": False, "vip_until": None}
+    assert wallet.VIP_TRIAL_ON_SALE is False
+    assert wallet.vip_trial_available_from_row(fresh)
+    assert not wallet.vip_trial_purchasable_from_row(fresh)
+    monkeypatch.setattr(wallet, "VIP_TRIAL_ON_SALE", True)
+    assert wallet.vip_trial_purchasable_from_row(fresh)
+    assert not wallet.vip_trial_purchasable_from_row({"vip_trial_used": True, "vip_until": None})

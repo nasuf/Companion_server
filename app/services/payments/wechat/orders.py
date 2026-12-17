@@ -104,7 +104,9 @@ def _safe_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def _trial_unavailable(user_id: str) -> bool:
-    """与 catalog 页同一判据：用过体验价或当前已是 VIP 都不能买。"""
+    """与 catalog 页同一判据：体验已下架、用过体验价或当前已是 VIP 都不能买。"""
+    if not wallet.VIP_TRIAL_ON_SALE:
+        return True
     rows = await db.query_raw(
         "SELECT vip_trial_used, vip_until FROM user_wallets WHERE user_id = $1",
         user_id,

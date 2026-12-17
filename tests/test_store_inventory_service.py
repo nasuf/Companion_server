@@ -262,11 +262,12 @@ async def test_get_catalog_marks_vip_status(monkeypatch):
     result = await store_inventory.get_catalog("user-1")
 
     assert result["is_vip"] is False
-    assert result["vip_trial_available"] is True
+    # ¥1 体验已下架：符合资格的账号也不可购买。
+    assert result["vip_trial_available"] is False
     by_kind = {item["product_kind"]: item for item in result["products"]}
     assert by_kind["gift_1"]["price"] == 25
     assert by_kind["gift_1"]["member_price"] == 18
-    assert result["bundles"]["vip_trial"]["available"] is True
+    assert result["bundles"]["vip_trial"]["available"] is False
     assert result["bundles"]["music"]["tiers"][0]["ticket_price"] == 10
 
 
