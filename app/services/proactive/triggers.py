@@ -534,12 +534,6 @@ async def _handle_reminder_trigger(trigger, now: datetime) -> None:
             trigger.id[:8],
         )
         return
-    from app.services.authenticity import chat_block
-
-    if await chat_block.is_blocked(user_id):
-        logger.info("reminder skipped for chat-blocked user=%s trigger=%s",
-                    str(user_id)[:8], trigger.id[:8])
-        return
     data = trigger.actionData or {}
     memory_id = data.get("memory_id")
     summary = (data.get("summary") or "").strip()
@@ -604,6 +598,13 @@ async def _handle_reminder_trigger(trigger, now: datetime) -> None:
     daily_key = f"trigger_count:{agent_id}:{user_id}:{now.strftime('%Y%m%d')}"
 
     if sent_to_ai:
+        from app.services.authenticity import chat_block
+
+        # AI 代聊封禁: 预检和提醒文案都要调模型, 在这之前停; 不调模型的打卡推送照发
+        if await chat_block.is_blocked(user_id):
+            logger.debug("reminder skipped for chat-blocked user=%s trigger=%s",
+                         str(user_id)[:8], trigger.id[:8])
+            return
         # pre-check: 看最近 30min 对话, 判别隐式完成 / 取消 / 改期 / 仍需要
         recent = await _fetch_recent_messages_for_reminder(agent_id, user_id, now)
         state_info = await reminder_pre_check(

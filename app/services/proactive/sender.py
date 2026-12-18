@@ -909,6 +909,7 @@ async def generate_and_send_proactive(
         return False
     # AI 代聊封禁: 触发器 / 手动接口 / 时间窗都经过这里, 调模型之前拦下
     if await chat_block.is_blocked(state.user_id):
+        await _log_skip(state, trigger_type, "ai_relay_blocked", send_outcome=send_outcome)
         return False
     # 绑 ContextVar 让本调用栈的 LLM 工厂应用该 agent 的模型 override.
     # 不绑的话主动消息生成 / AI 自我记忆抽取都会用 system 全局, 跟 chat 路径
