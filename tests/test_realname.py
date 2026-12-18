@@ -319,6 +319,7 @@ async def test_proactive_gate_stops_unverified_users(monkeypatch):
     from app.services.proactive import gates
 
     monkeypatch.setattr(gates.db, "query_raw", AsyncMock(return_value=[{"status": "active"}]))
+    monkeypatch.setattr("app.services.authenticity.chat_block.is_blocked", AsyncMock(return_value=False))
     state = SimpleNamespace(workspace_id="w", user_id="u1")
     monkeypatch.setattr(realname, "chat_block_reason", AsyncMock(return_value="id_card"))
     gate = await gates.check_workspace(state)

@@ -156,6 +156,7 @@ async def test_proactive_and_push_suppressed_during_cooldown(monkeypatch):
 
     monkeypatch.setattr(gates.db, "query_raw", AsyncMock(return_value=[{"status": "active"}]))
     monkeypatch.setattr(realname, "chat_block_reason", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.authenticity.chat_block.is_blocked", AsyncMock(return_value=False))
     monkeypatch.setattr(ad, "pending", AsyncMock(return_value=True))  # noqa
     gate = await gates.check_workspace(SimpleNamespace(workspace_id="w", user_id="u1"))
     assert (gate.action, gate.reason) == ("stop", "deletion_pending")
@@ -189,6 +190,7 @@ async def test_push_and_gate_pass_when_not_pending(monkeypatch):
 
     monkeypatch.setattr(gates.db, "query_raw", AsyncMock(return_value=[{"status": "active"}]))
     monkeypatch.setattr(realname, "chat_block_reason", AsyncMock(return_value=None))
+    monkeypatch.setattr("app.services.authenticity.chat_block.is_blocked", AsyncMock(return_value=False))
     monkeypatch.setattr(ad, "pending", AsyncMock(return_value=False))
     assert await gates.check_workspace(SimpleNamespace(workspace_id="w", user_id="u1")) is None
 

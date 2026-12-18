@@ -236,6 +236,7 @@ async def test_window_gates_order_and_actions(monkeypatch):
     assert await gates.check_window_gates(_record(), now=NOW) == Gate("stop", "workspace_inactive")
 
     monkeypatch.setattr(gates.db, "query_raw", AsyncMock(return_value=[{"status": "active"}]))
+    monkeypatch.setattr("app.services.authenticity.chat_block.is_blocked", AsyncMock(return_value=False))
     monkeypatch.setattr(gates, "offline_activity_owns_channel", AsyncMock(return_value=False))
     monkeypatch.setattr(gates, "has_recent_user_activity", AsyncMock(return_value=True))
     gate = await gates.check_window_gates(_record(), now=NOW)

@@ -1022,6 +1022,14 @@ async def websocket_endpoint(websocket: WebSocket, conversation_id: str):
                         await websocket.close(code=4403, reason="realname_required")
                         break
                     payload = raw.get("data") or {}
+                    # AI 代聊封禁: 排队和调模型之前拦下, 连接保留 (仍可看历史), 这条消息标失败
+                    from app.services.authenticity import chat_block
+                    if await chat_block.is_blocked(user_id, role=principal.role):
+                        await websocket.send_json({"type": "error", "data": {
+                            "code": "ai_relay_blocked", "message": "检测到异常使用，已暂停服务",
+                            "client_id": payload.get("client_id"),
+                        }})
+                        continue
                     if sql_chat_ingress_enabled():
                         from app.services.runtime.chat_entrypoint import handle_sql_chat_frame
 

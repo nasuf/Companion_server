@@ -122,6 +122,10 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     if await realname.chat_block_reason(principal.user_id, role=principal.role):
         await websocket.close(code=4403, reason="realname_required")
         return
+    from app.services.authenticity import chat_block
+    if await chat_block.is_blocked(conv.userId, role=principal.role):
+        await websocket.close(code=4403, reason="ai_relay_blocked")
+        return
     # 全局开关关闭时不建立新通话：旧版客户端仍可能有入口，服务端是最后一道闸。
     if not await is_voice_call_enabled():
         await websocket.close(code=4403, reason="voice_call_disabled")

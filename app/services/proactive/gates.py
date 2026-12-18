@@ -81,6 +81,9 @@ async def check_workspace(state: ProactiveStateRecord) -> Gate | None:
     from app.services.identity import realname
     if await realname.chat_block_reason(state.user_id):
         return Gate("stop", "realname_required")
+    from app.services.authenticity import chat_block
+    if await chat_block.is_blocked(state.user_id):
+        return Gate("stop", "ai_relay_blocked")
     from app.services import account_deletion
     if await account_deletion.pending(state.user_id, database=db):
         return Gate("stop", "deletion_pending")
