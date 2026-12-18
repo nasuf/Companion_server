@@ -534,6 +534,12 @@ async def _handle_reminder_trigger(trigger, now: datetime) -> None:
             trigger.id[:8],
         )
         return
+    from app.services.authenticity import chat_block
+
+    if await chat_block.is_blocked(user_id):
+        logger.info("reminder skipped for chat-blocked user=%s trigger=%s",
+                    str(user_id)[:8], trigger.id[:8])
+        return
     data = trigger.actionData or {}
     memory_id = data.get("memory_id")
     summary = (data.get("summary") or "").strip()

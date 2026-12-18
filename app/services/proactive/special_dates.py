@@ -306,8 +306,9 @@ async def send_special_date_proactive(
         return False
 
     from app.services.admin_takeover.service import is_user_taken_over
+    from app.services.authenticity import chat_block
 
-    if await is_user_taken_over(user_id):
+    if await is_user_taken_over(user_id) or await chat_block.is_blocked(user_id):
         return False
 
     now_ts = now or datetime.now(UTC)

@@ -95,3 +95,37 @@ def test_voice_call_entry_rejects_blocked_user(monkeypatch, blocked, reason):
         with client.websocket_connect("/ws/voice/conv"):
             pass
     assert (closed.value.code, closed.value.reason) == (4403, reason)
+
+
+@pytest.mark.asyncio
+async def test_proactive_send_paths_stop_blocked_user_before_model(monkeypatch):
+    """触发器 / 手动接口 / 时间窗共用的发送主流程, 以及首句、提醒、特殊日期都在调模型前停."""
+    from app.services.admin_takeover import service as takeover
+    from app.services.chat import intent_replies
+    from app.services.proactive import sender, special_dates, triggers
+
+    monkeypatch.setattr(chat_block, "is_blocked", AsyncMock(return_value=True))
+    monkeypatch.setattr(takeover, "is_user_taken_over", AsyncMock(return_value=False))
+    monkeypatch.setattr(takeover, "is_conversation_taken_over", AsyncMock(return_value=False))
+    bind = AsyncMock()
+    monkeypatch.setattr("app.services.runtime_config.bind_agent_context", bind)
+    eligibility = AsyncMock()
+    monkeypatch.setattr(sender, "_check_send_eligibility", eligibility)
+    reminder_message = AsyncMock()
+    monkeypatch.setattr(intent_replies, "reminder_message", reminder_message)
+    can_send = AsyncMock()
+    monkeypatch.setattr(special_dates, "can_send_proactive", can_send)
+
+    state = SimpleNamespace(user_id="u1", agent_id="a1")
+    assert await sender.generate_and_send_proactive(state, trigger_type="window") is False
+    assert await sender.send_first_greeting(conversation_id="c1", user_id="u1", agent_id="a1") is False
+    trigger = SimpleNamespace(id="trigger-1", aiAgentId="a1", userId="u1", actionData={"summary": "喝水"})
+    assert await triggers._handle_reminder_trigger(trigger, None) is None
+    assert await special_dates.send_special_date_proactive(
+        agent_id="a1", user_id="u1", occasions=[object()]) is False
+
+    bind.assert_not_awaited()
+    eligibility.assert_not_awaited()
+    reminder_message.assert_not_awaited()
+    can_send.assert_not_awaited()
+    assert chat_block.is_blocked.await_count == 4

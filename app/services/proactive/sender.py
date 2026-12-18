@@ -903,8 +903,12 @@ async def generate_and_send_proactive(
 ) -> bool:
     """A 模式 (原主动回复) 发送主流程: 资格 → 话题 → 热点 → 生成 → 附件 → 发送 → 记账."""
     from app.services.admin_takeover.service import is_user_taken_over
+    from app.services.authenticity import chat_block
 
     if await is_user_taken_over(state.user_id):
+        return False
+    # AI 代聊封禁: 触发器 / 手动接口 / 时间窗都经过这里, 调模型之前拦下
+    if await chat_block.is_blocked(state.user_id):
         return False
     # 绑 ContextVar 让本调用栈的 LLM 工厂应用该 agent 的模型 override.
     # 不绑的话主动消息生成 / AI 自我记忆抽取都会用 system 全局, 跟 chat 路径
@@ -1167,6 +1171,10 @@ async def send_first_greeting(
     except Exception:
         taken_over = False
     if taken_over:
+        return False
+    from app.services.authenticity import chat_block
+
+    if await chat_block.is_blocked(user_id):
         return False
     await bind_agent_context(agent_id)
 
