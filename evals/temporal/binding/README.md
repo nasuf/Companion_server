@@ -7,7 +7,7 @@
 对同一份生产提示词快照、同一模型分别指定旧版和候选源码，运行：
 
 ```sh
-python evals/temporal_binding/run.py --source-root /isolated/checkout \
+python -m evals.temporal.binding.run --source-root /isolated/checkout \
   --prompt-snapshot /private/prompts.json --output /private/fresh-result.json \
   --model doubao-seed-character-260628 --samples 5 --live
 ```

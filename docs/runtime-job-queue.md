@@ -1,7 +1,8 @@
 # Runtime job queue: atomic transitions and leases
 
-The queue currently runs `agent_initialization`. Chat turn execution and the
-LangGraph selector are unchanged. No database schema or prompt changes are
+The queue runs five job types (`handler_registry.py`): `agent_initialization`,
+`location_share_memory`, `message_statistics`, `turn_statistics` and
+`offline_arrival`. Chat turn execution and the LangGraph selector are unchanged. No database schema or prompt changes are
 required. Existing Redis keys, payloads, status names and admin actions remain
 compatible; new fields are optional for older readers.
 

@@ -18,6 +18,16 @@ recovery. Those remain TIME03–TIME11 scopes.
 - `expression`: existing natural-language time rendering.
 - `reminders`: pure target resolution shared by direct and pending reminders.
   Storage, scheduling, leases and delivery stay in their owning domains.
+- `compute`: counts, order and gaps over dates the user mentioned, computed in
+  code before the reply (TIME08).
+- `followup_decision`: one optional follow-up decision (same-event repeat,
+  response, cooldown) shared by replies and proactive A/B messages.
+- `topic_policy`, `topic_store`, `topic_observations`, `topic_retention`,
+  `topic_admin`: explicit topic stop/pause preferences, their durable SQL storage,
+  bounded observations, retention and audited admin operations.
+- `source_evidence`, `change_constraints`, `validity_context`: source-date support,
+  constraints from committed fact changes and live revalidation of recalled
+  temporal assertions. None of them establishes event truth on its own.
 
 The graph builds one trusted TurnClock and passes it into both reminder paths.
 Source time interprets the expression; fresh execution time checks expiry. An

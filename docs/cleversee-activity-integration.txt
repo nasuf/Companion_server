@@ -69,9 +69,10 @@ Credentials are environment/GitHub secrets only; never checked into Git.
 OFFLINE_SEARCH_PROVIDER=cleversee; OFFLINE_TAVILY_FALLBACK=false.
 CLEVERSEE_POI_COORDINATE_SYSTEM=gcj02 (change only after contract validation).
 OFFLINE_DISCOVERY_RADIUS_M=15000; OFFLINE_EVENT_HORIZON_DAYS=30.
-OFFLINE_MODEL_PROVIDER=dashscope, OFFLINE_CHAT_MODEL=qwen3.5-plus,
-OFFLINE_SMALL_MODEL=qwen3.5-flash reuse DASHSCOPE_API_KEY. This is an explicit
-activity route verified by live calls; provider=runtime follows chat settings.
+OFFLINE_MODEL_PROVIDER defaults to runtime (deploy.yml), which follows the chat
+model settings. Setting it to dashscope with OFFLINE_CHAT_MODEL=qwen3.5-plus and
+OFFLINE_SMALL_MODEL=qwen3.5-flash (reusing DASHSCOPE_API_KEY) is the explicit
+activity route that was verified by live calls.
 Native SDK is pinned to alibabacloud_iqs20240712==6.0.1.
 Transport budgets, two concurrent calls and a shared Redis 5QPS gate bound load;
 public-response caching avoids repeat calls. CleverSee is metered, not inherently

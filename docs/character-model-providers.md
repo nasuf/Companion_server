@@ -98,4 +98,4 @@ gh variable set MINIMAX_BASE_URL \
 5. 验证稳定后再保存为全局主回复模型。辅助任务建议先保留现有低成本小模型。
 
 切换是热更新：保存后下一次 LLM 调用使用新配置；已经在流式生成中的回复仍由
-旧模型完成。远程失败时现有本地 Ollama fallback 机制保持不变。
+旧模型完成。远程失败时回退到备用云模型：主回复用 `FALLBACK_CHAT_PROVIDER/MODEL`（默认 dashscope `qwen3.5-plus`），辅助任务用 `FALLBACK_UTILITY_PROVIDER/MODEL`（默认 deepseek `deepseek-v4-flash`）；备用与主模型相同时不重试，本地 Ollama 主模型不回退。

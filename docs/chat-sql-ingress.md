@@ -1,5 +1,7 @@
 # Transactional chat ingress (R01.03, staged)
 
+> 状态（2026-12）：本文描述的 SQL 入口和消费者在生产保持关闭（`chat_ingress_backend="redis"`，SQL 消费者未启用），聊天仍走 Redis 队列。按规模触发条件再评估是否启用，见路线图 R01.07 / CONV01.02。
+
 `chat_ingress.accept_chat_message` commits a user message, immutable input receipt
 and its Run/Job in one short, server-scoped PostgreSQL transaction. Multiple
 receipts may share a Run/Job when they belong to one aggregation window.

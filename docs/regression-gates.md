@@ -65,7 +65,7 @@ Create disposable loopback PostgreSQL/Redis services, then export explicitly:
 |---|---|
 | `PROACTIVE_E2E_DATABASE_URL` | `postgresql://…@127.0.0.1:PORT/companion_proactive_e2e` |
 | `MEMORY_EVAL_TEST_DATABASE_URL` | `…/companion_memory_eval_ci` or `…/companion_memory_eval_gate` |
-| `G03_TEST_DATABASE_URL`, `TTS_TEST_DATABASE_URL` | Disposable `…/postgres` scratch database |
+| `G03_TEST_DATABASE_URL`, `TTS_TEST_DATABASE_URL`, `BILLING_TEST_DATABASE_URL` | Disposable `…/postgres` scratch database |
 | `MEMORY_EVAL_TEST_REDIS_URL` | `redis://127.0.0.1:PORT/13` |
 | `PROACTIVE_E2E_REDIS_URL` | `redis://127.0.0.1:PORT/14` |
 | `RUNTIME_JOB_TEST_REDIS_URL` | `redis://127.0.0.1:PORT/15` |

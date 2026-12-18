@@ -1,5 +1,7 @@
 # Durable execution storage (R01.02)
 
+> 状态（2026-12）：本文描述的 SQL 入口和消费者在生产保持关闭（`chat_ingress_backend="redis"`，SQL 消费者未启用），聊天仍走 Redis 队列。按规模触发条件再评估是否启用，见路线图 R01.07 / CONV01.02。
+
 This release adds `AgentRun`, `RuntimeJob`, `AgentAction` and `RuntimeOutbox`
 through Prisma migration `20261007013000_runtime_execution_foundation`.
 It does **not** activate SQL enqueueing, SQL consumers, delivery workers or a

@@ -80,8 +80,8 @@ use production DB data or production credentials. Real model/cost/latency
 qualification is a separate G02 gate. No deidentified production sample is
 currently available. Passing these tests is not a claim of zero production risk.
 
-Canonical task ledger and historical release records live in the user-facing
-`companion-refactor-roadmap.json/html/csv` deliverables in this Codex thread.
+Task status and release history are tracked in the project roadmap ledger
+(`companion-refactor-roadmap.json`), which lives outside this repository.
 
 Prompt changes follow the user's two-track rule. Audit the current production
 text and complete version history before changing a registry key. Only keys

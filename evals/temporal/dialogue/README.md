@@ -1,6 +1,6 @@
 # Temporal dialogue evidence qualification
 
-This suite complements the 240 deterministic parser properties in `evals/temporal_contract`.
+This suite complements the 240 deterministic parser properties in `evals/temporal/contract`.
 It contains **240 authored multi-turn scenarios**: 120 development and 120 held-out,
 12 categories, 10 scenarios per category and partition. Each scenario has a fixed
 criterion and a distinct family ID. Inputs and partitions were authored before candidate
@@ -35,12 +35,12 @@ explicit argument. No provider credentials are stored. Raw prompts/results are p
 local evidence, not Git artifacts.
 
 ```sh
-python evals/temporal_dialogue/run.py --source-root /isolated/source \
+python -m evals.temporal.dialogue.run --source-root /isolated/source \
   --prompt-snapshot /private/prompts.json --output /private/holdout-0.jsonl \
   --model MODEL --judge-model qwen3.5-plus --split holdout --samples 5 \
   --shards 2 --shard 0 --live
 # Run shard 1 in a separate process, never threads sharing monkeypatches.
-python evals/temporal_dialogue/report.py /private/holdout-0.jsonl /private/holdout-1.jsonl \
+python -m evals.temporal.dialogue.report /private/holdout-0.jsonl /private/holdout-1.jsonl \
   --output /private/summary.json
 ```
 

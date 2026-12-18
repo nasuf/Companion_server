@@ -4,86 +4,106 @@ This repo deploys to the Tencent Cloud CVM through GitHub Actions.
 
 ## What the workflow deploys
 
-- `companion-server` bound to `127.0.0.1:8000`
-- Self-hosted Postgres + pgvector on the CVM data disk
-- Self-hosted Redis on the CVM data disk
-- Self-hosted Ollama for `bge-m3` embeddings on the CVM data disk
-- Prompt template migration applied during deploy
+Pushes to `main` run `ci.yml`; `deploy.yml` starts only after that exact commit's CI
+succeeded. It deploys:
 
-Server path on the VPS:
+- `companion-server` bound to `127.0.0.1:8000` (`APP_RUNTIME_ROLE=integrated`,
+  `WEB_CONCURRENCY` workers, default 2)
+- Self-hosted Postgres + pgvector, Redis and Ollama on the CVM data disk
+- The embedding model named by `CALIBRATED_EMBEDDING_MODEL` in
+  `app/services/memory/config.py` (currently `qwen3-embedding:0.6b`), pulled into
+  Ollama if missing. Semantic repetition checks use DashScope
+  `text-embedding-v4` separately (`app/services/chat/reply_repetition/semantic.py`).
+- Prompt templates are seeded at server startup (`ensure_prompt_templates`), not by
+  the deploy script. Keys already saved in the admin console keep their saved text.
 
-- `/app/companion-server`
+Server path on the VPS: `/app/companion-server`.
+
+## Deploy steps (`deploy.yml`, "Deploy server stack on VPS")
+
+1. Sync the repo to `/app/companion-server` and build the candidate image.
+2. Regenerate `.env` from GitHub secrets and variables (the whole file is replaced on
+   every deploy; edits made on the host are lost).
+3. Preflight checks; any failure stops the deploy before the server is touched:
+   required keys (below), WeChat JSSDK, Tavily, APNs, Apple IAP, WeChat Pay
+   (`scripts/deploy_wechatpay_preflight.sh`), Alipay
+   (`scripts/deploy_alipay_preflight.sh`), JPush, chat-graph flags and Redis alert
+   recipients.
+4. Start Postgres, Redis and Ollama; pull the embedding model if needed.
+5. If the running image equals the candidate and all workers are healthy, reuse it;
+   otherwise stop the server. **This is a service outage until step 7 finishes**
+   (single container, no zero-downtime deploy).
+6. `prisma migrate deploy` with `MIGRATION_DATABASE_URL`. A failed migration stops the
+   deploy and needs inspected recovery.
+7. Start the server, wait for `/health`, then verify every worker
+   (`scripts/verify_server_workers.py`).
+8. Host maintenance (`scripts/deploy_host_maintenance.sh`): release archive and
+   rotation (see `docs/release-rollback-artifacts.md`).
+9. `cleanup-artifacts` deletes artifacts of the successful run.
 
 ## GitHub configuration
 
-Use both repository `Secrets` and repository `Variables`.
+Use repository `Secrets` and `Variables`. `deploy.yml` is the source of truth; the
+lists below are the ones that matter for a first setup.
 
-### VPS access
+### Required for every production deploy
 
-- `VPS_SSH_KEY`
+The deploy exits if any of these is empty in the generated `.env`:
 
-### Repository Secrets
+- Secrets: `VPS_HOST`, `VPS_SSH_KEY`, `POSTGRES_PASSWORD`, `JWT_SECRET`,
+  `DASHSCOPE_API_KEY`, `ARK_API_KEY`, `JAMENDO_CLIENT_ID`
+- Variables: `VPS_USERNAME`, `VPS_PORT`, `CORS_ALLOWED_ORIGINS`, `OLLAMA_BASE_URL`,
+  `EMBEDDING_PROVIDER`
+- With deploy defaults (set only to override): `DASHSCOPE_ASR_ENDPOINT`,
+  `DASHSCOPE_ASR_MODEL`, `JAMENDO_BASE_URL`, `JAMENDO_DEFAULT_LIBRARIES`,
+  `ARK_BASE_URL`, `DOUBAO_VISION_MODEL`
 
-- `VPS_HOST`
-- `POSTGRES_PASSWORD`
-- `JWT_SECRET`
-- `WECHAT_MOBILE_APP_SECRET`
-- `DASHSCOPE_API_KEY`
-- `DASHSCOPE_TTS_API_KEY`
-- `DEEPSEEK_API_KEY`
-- `LANGSMITH_API_KEY`
+`DATABASE_URL`, `MIGRATION_DATABASE_URL` and `REDIS_URL` are built by the workflow.
 
-Optional:
+### Models
 
-- `ANTHROPIC_API_KEY`
-- `APNS_AUTH_KEY`
-- `APNS_KEY_ID`
-- `CHAT_LINK_SEARCH_API_KEY` (custom provider)
-- `TAVILY_API_KEY` (Tavily provider)
-- `BRAVE_SEARCH_API_KEY` (Brave provider)
+- Variables: `ONLINE_MODEL`, `REMOTE_PROVIDER`, `REMOTE_CHAT_PROVIDER`,
+  `REMOTE_SMALL_PROVIDER`, `REMOTE_CHAT_MODEL`, `REMOTE_SMALL_MODEL`,
+  `LOCAL_CHAT_MODEL`, `LOCAL_SMALL_MODEL`, `DASHSCOPE_BASE_URL`,
+  `DASHSCOPE_CHARACTER_BASE_URL`, `DASHSCOPE_ENABLE_THINKING`,
+  `DASHSCOPE_WORKSPACE_ID`, `DEEPSEEK_BASE_URL`, `MINIMAX_BASE_URL`
+- Secrets: `DEEPSEEK_API_KEY`, `MINIMAX_API_KEY`, `ANTHROPIC_API_KEY` (optional)
 
-### Repository Variables
+Voice (ASR, TTS and voice calls) uses `DASHSCOPE_API_KEY` plus the optional
+`DASHSCOPE_WORKSPACE_ID`; there is no separate TTS key.
 
-- `VPS_PORT`
-- `VPS_USERNAME`
-- `POSTGRES_USER`
-- `POSTGRES_DB`
-- `ONLINE_MODEL`
-- `REMOTE_PROVIDER`
-- `OLLAMA_BASE_URL`
-- `DASHSCOPE_BASE_URL`
-- `DASHSCOPE_ENABLE_THINKING`
-- `DEEPSEEK_BASE_URL`
-- `LOCAL_CHAT_MODEL`
-- `LOCAL_SMALL_MODEL`
-- `REMOTE_CHAT_MODEL`
-- `REMOTE_SMALL_MODEL`
-- `TRACE_BACKEND` (default `local`; self-hosted trace collection, no LangSmith quota)
-- `TRACE_RETENTION_DAYS` (default `30`)
-- `LANGSMITH_TRACING` (keep `false` unless `TRACE_BACKEND=langsmith`)
-- `CORS_ALLOWED_ORIGINS`
-- `WECHAT_LOGIN_ENABLED`
-- `WECHAT_MOBILE_APP_ID`
-- `APNS_ENABLED`
-- `APNS_TEAM_ID`
-- `APNS_TOPIC`
-- `APNS_USE_SANDBOX`
-- `NOTIFICATION_MAX_ATTEMPTS`
-- `NOTIFICATION_DISPATCH_BATCH_SIZE`
-- `PROACTIVE_LINK_RECOMMENDATION_ENABLED`
-- `PROACTIVE_LINK_RECOMMENDATION_PROBABILITY`
-- `PROACTIVE_LINK_CANDIDATE_URLS`
-- `CHAT_LINK_SEARCH_PROVIDER`
-- `CHAT_LINK_SEARCH_ENDPOINT`
-- `CHAT_LINK_SEARCH_TIMEOUT_S`
-- `TAVILY_SEARCH_ENDPOINT`
-- `BRAVE_SEARCH_ENDPOINT`
+### Tracing and logs
 
-### Database and cache
+- Variables: `TRACE_BACKEND` (default `local`), `TRACE_RETENTION_DAYS` (default 30),
+  `LANGSMITH_TRACING` (keep `false` unless `TRACE_BACKEND=langsmith`), `AXIOM_DATASET`,
+  `AXIOM_ORG_ID`, `AXIOM_LOG_LEVEL`
+- Secrets (optional): `LANGSMITH_API_KEY`, `AXIOM_TOKEN`
+
+### Feature modules
+
+| Module | Switch | Other settings | Notes |
+|---|---|---|---|
+| Apple IAP | `APPLE_IAP_ENABLED` | `APPLE_IAP_*` vars, secrets `APPLE_IAP_ISSUER_ID`, `APPLE_IAP_KEY_ID` | `.p8` placed by hand at `/app/companion-secrets/iap/SubscriptionKey.p8` |
+| WeChat Pay | `WECHATPAY_ENABLED` | `WECHATPAY_*` vars, secret `WECHATPAY_API_V3_KEY`, `WECHAT_H5_APP_ID` | PEM files placed by hand under `/app/companion-secrets/wechatpay/` |
+| Alipay | `ALIPAY_ENABLED` | `ALIPAY_*` vars | key files placed by hand under `/app/companion-secrets/alipay/` |
+| WeChat login / H5 | `WECHAT_LOGIN_ENABLED`, `WECHAT_JSSDK_ALLOWED_ORIGINS` | `WECHAT_{MOBILE,MINI,H5}_APP_ID` vars and `_APP_SECRET` secrets | JSSDK origins require the H5 app id and secret |
+| SMS | `SMS_ENABLED` | `TENCENT_SMS_*` | required by any real-name mode |
+| Real name | `REALNAME_MODE` (`off` / `phone` / `id_card`, default `off`) | secrets `TENCENT_REALNAME_SECRET_ID/KEY`, `REALNAME_HASH_KEY` | see `docs/realname.md`; never rotate `REALNAME_HASH_KEY` |
+| Push | `APNS_ENABLED`, `JPUSH_ENABLED` | `APNS_*`, `JIGUANG_PUSH_*` | see "iOS remote notifications" below and `docs/android-jpush.md` |
+| Offline activities | `OFFLINE_SEARCH_PROVIDER` (default `cleversee`) | secrets `ALI_CLOUD_ACCESS_KEY_ID/SECRET`, `ALI_CLEVERSEE_API_KEY`; `OFFLINE_MODEL_PROVIDER` (default `runtime`) | cleversee keys are required when it is the provider |
+| Proactive trending | — | `PROACTIVE_HOT_API_URL`, secret `PROACTIVE_HOT_API_KEY`, `PROACTIVE_HOT_MAX_AGE_DAYS` | |
+
+Purchase switches per channel, the voice-call switch (`voice_call_enabled`, default
+off) and AI-relay chat blocks are database settings changed in the admin console, not
+environment variables. See `docs/payments.md` and `docs/user-authenticity.md`.
 
 ## Recommended current values
 
 ### Database
+
+The workflow writes these URLs itself. `DB_CONNECTION_LIMIT*`,
+`DB_MAX_CONCURRENT_QUERIES` and `DB_QUERY_MAX_RETRIES` come from
+`docker-compose.deploy.yml` (defaults shown), not from GitHub.
 
 ```env
 POSTGRES_USER=companion
@@ -148,7 +168,7 @@ variables:
 
 ```env
 # GitHub Secret
-JAMENDO_CLIENT_ID=2721f58a
+JAMENDO_CLIENT_ID=<client-id>
 
 # GitHub Variables
 JAMENDO_BASE_URL=https://api.jamendo.com/v3.0
@@ -166,6 +186,12 @@ Toutiao, Douyin, and Zhihu. Proactive link recommendations can also search
 those platforms and send an `external_link` card from the agent. The agent
 never invents URLs: search results are filtered to supported platform domains
 before the backend fetches metadata and creates a card.
+
+`deploy.yml` passes only `CHAT_LINK_SEARCH_PROVIDER` (default `custom`),
+`CHAT_LINK_SEARCH_TIMEOUT_S`, `TAVILY_SEARCH_ENDPOINT` and `TAVILY_API_KEY`.
+`CHAT_LINK_SEARCH_ENDPOINT`, `CHAT_LINK_SEARCH_API_KEY` and the Brave settings are
+not written to the generated `.env`, so the custom and Brave providers below are
+for local or manual setups only.
 
 Choose one provider:
 
@@ -201,11 +227,12 @@ PROACTIVE_LINK_CANDIDATE_URLS=
 CHAT_LINK_SEARCH_TIMEOUT_S=8
 ```
 
-After the deploy writes `.env`, run a live smoke test on the server:
+To check a provider with real search, run the smoke script locally or in a
+disposable container with the provider key; do not start extra processes inside the
+serving API container (see `docs/production-verification.md`):
 
 ```bash
-cd /app/companion-server
-uv run python scripts/smoke_chat_link_provider.py --query "周末咖啡 分享" --require-live
+python scripts/smoke_chat_link_provider.py --query "周末咖啡 分享" --require-live
 ```
 
 Expected success output includes `"status": "ok"`, at least one supported
@@ -242,21 +269,13 @@ builds installed directly from Xcode/Flutter. TestFlight and App Store builds
 use the production APNs environment, so the production deploy should keep
 `APNS_USE_SANDBOX=false`.
 
-For local Ollama:
+### Local Ollama models
 
 ```env
 ONLINE_MODEL=false
-REMOTE_PROVIDER=dashscope
 OLLAMA_BASE_URL=http://ollama:11434
-DASHSCOPE_API_KEY=
-DASHSCOPE_TTS_API_KEY=
-DASHSCOPE_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
-DASHSCOPE_ENABLE_THINKING=false
-DEEPSEEK_BASE_URL=https://api.deepseek.com
 LOCAL_CHAT_MODEL=qwen2.5:14b
 LOCAL_SMALL_MODEL=qwen2.5:7b
-REMOTE_CHAT_MODEL=qwen3.5-plus
-REMOTE_SMALL_MODEL=qwen3.5-flash
 ```
 
 ## Notes
@@ -267,11 +286,11 @@ REMOTE_SMALL_MODEL=qwen3.5-flash
   - Keep `DB_MAX_CONCURRENT_QUERIES` less than or equal to `DB_CONNECTION_LIMIT` so request bursts queue in the app instead of exhausting database sessions.
   - `MIGRATION_DATABASE_URL` is for Prisma CLI / migrations only and should use `connection_limit=1`.
   - Do not run Prisma migrations through a transaction pooler because Prisma Migrate needs a stable database connection.
-- The memory system still uses embeddings internally, but you do not need to configure an embedding model separately anymore.
-- `ONLINE_MODEL=true` means chat / utility calls use `REMOTE_PROVIDER` (`dashscope`, `deepseek`, or `claude`) plus `REMOTE_*` model ids.
+- The embedding model is fixed in code (`CALIBRATED_EMBEDDING_MODEL`); changing it requires re-embedding stored memories and recalibrating thresholds (`scripts/reembed_memories.py`). `EMBEDDING_PROVIDER` is still a required variable.
+- `ONLINE_MODEL=true` means chat / utility calls use `REMOTE_CHAT_PROVIDER` / `REMOTE_SMALL_PROVIDER` (blank falls back to `REMOTE_PROVIDER`; `dashscope`, `deepseek`, `ark`, `minimax` or `claude`) plus `REMOTE_*` model ids. Model settings saved in the admin console (模型管理) take priority over these variables.
 - `ONLINE_MODEL=false` means chat / utility calls use local Ollama defaults.
 - Embeddings stay on the embedding provider path and are not switched to DeepSeek by `REMOTE_PROVIDER`.
-- The backend API is not exposed directly to the public internet in this deploy shape; Nginx on the web repo proxies requests to `127.0.0.1:8000`.
+- The backend API is not exposed directly to the public internet in this deploy shape; the host nginx site `/etc/nginx/sites-enabled/banshengcomp.com` proxies `/api/` and `/api/ws/` to `127.0.0.1:8000` (see `Companion_web/DEPLOYMENT.md`).
 - Admin APIs, including the prompt console endpoints, are protected by JWT admin role checks.
 - This deployment uses Redis DB 0 because the Tencent CVM Redis instance is dedicated to Companion.
   - local tunnel: `redis://localhost:6380/0`

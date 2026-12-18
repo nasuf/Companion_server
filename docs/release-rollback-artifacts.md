@@ -19,10 +19,15 @@ Directories are 0700, files 0600. These artifacts **contain credentials**; never
 upload them to GitHub artifacts or use their configuration in a local test.
 CLI diagnostics do not print configuration or Docker error output.
 
-After a successful deployment, retention keeps every archive from the last 14
-days, at least three archives, and the latest pointer. A corrupt archive stops
+After a successful deployment, retention rotates by capacity: Web keeps at most
+10 archives and 256 MiB, Server at most 5 archives and 4 GiB. The newest three
+archives and the latest pointer are always kept; older archives fill the rest of
+the budget newest first. A failed rotation only logs to syslog and does not fail
+the finished deployment. A corrupt archive stops
 pruning; it never justifies deleting other rollback artifacts. Insufficient
 capacity blocks the next deployment without deleting the current rollback.
+An hourly cron (`/etc/cron.d/companion-release-archives`, minute 17) runs the
+same rotation for both components.
 
 ## Recovery boundary
 

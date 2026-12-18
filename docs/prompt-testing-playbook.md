@@ -9,7 +9,7 @@
 | 通道 | 适用范围 | 入口 |
 |---|---|---|
 | **① Trace 面板** | 聊天热路径 + 后台管线（post 步骤）+ 主动消息 | 聊天消息 / 主动消息上的 Trace 按钮 → 步骤详情内可编辑该步 prompt 并重放 |
-| **② Replay 端点** | **全部 144 个 key**（含 trace 覆盖不到的） | `POST /admin-api/prompts/replay`，传 prompt_key + 参数即试跑；支持复放原消息的完整 prompt 栈 |
+| **② Replay 端点** | **全部注册的 key**（2026-12-18 为 223 个，以 `PROMPT_DEFINITIONS` 为准）（含 trace 覆盖不到的） | `POST /admin-api/prompts/replay`，传 prompt_key + 参数即试跑；支持复放原消息的完整 prompt 栈 |
 | **③ Axiom 日志** | 验证行为开关类（非文案）改动 | app.axiom.co，按 event 字段过滤 |
 
 **核心结论：不是所有 prompt 都出现在 trace 面板（见第四节缺口清单），但所有 prompt 都可通过 ② 测试。**

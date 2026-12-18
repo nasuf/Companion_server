@@ -1,5 +1,7 @@
 # Reply commits and client Outbox (R01.05, staged)
 
+> 状态（2026-12）：本文描述的 SQL 入口和消费者在生产保持关闭（`chat_ingress_backend="redis"`，SQL 消费者未启用），聊天仍走 Redis 队列。按规模触发条件再评估是否启用，见路线图 R01.07 / CONV01.02。
+
 `prepare_chat_result` captures a bounded immutable reply batch and returns the
 SQL-only callback accepted by `SqlJobQueue.finish`. Assistant messages, their
 reply events, one `done` event and Run/Job success commit together. The prepared callback is bound to its exact

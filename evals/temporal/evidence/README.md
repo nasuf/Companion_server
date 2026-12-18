@@ -11,7 +11,7 @@ separate regression set.
 Reuse the actual reply executor and renderer with explicit source/prompt snapshots:
 
 ```sh
-python evals/temporal_binding/run.py --cases evals/temporal_evidence/cases.json \
+python -m evals.temporal.binding.run --cases evals/temporal/evidence/cases.json \
   --source-root /path/to/isolated/source --prompt-snapshot /path/to/prompts.json \
   --output /path/to/fresh-results.json --model MODEL --judge-model JUDGE \
   --samples 3 --live

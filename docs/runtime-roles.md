@@ -10,7 +10,7 @@ checkpoints or a new production process topology.
 | `app.main:app` | `integrated` | Existing API, scheduler and Redis job consumer |
 | `app.main:app` | `api` | API/WS, configuration refresh and local Redis recovery; no business timers or job consumer |
 | `jobs.runtime:app` | `scheduler` | Existing distributed timers, delayed-turn scan, configuration refresh and dependency probes; no initialization queue consumer |
-| `jobs.runtime:app` | `background` | Shared initialization handler registry, one sequential Redis consumer loop, configuration refresh and dependency probes |
+| `jobs.runtime:app` | `background` | Shared job handler registry (five job types, see `docs/runtime-job-queue.md`), one sequential Redis consumer loop, configuration refresh and dependency probes |
 
 A role passed to the wrong entry point fails before dependency startup. Unknown
 roles, including unfinished SQL foreground/delivery roles, cannot activate a
@@ -21,8 +21,12 @@ Dependency loss returns HTTP 503 and prevents new background scans; recovery
 restores readiness. Dependency probes have four-second deadlines. Health is
 process/dependency readiness, not proof of success for every scheduled task.
 
+Production runs the `integrated` role only (`docker-compose.deploy.yml`).
+
 The initialization pipeline is in `app.services.agent_initialization`, shared by
-the API's existing local fallback and registered queue handler. Both consumer
+the API's existing local fallback and registered queue handler. The other four
+job types (`location_share_memory`, `message_statistics`, `turn_statistics`,
+`offline_arrival`) are registered by the same `register_runtime_handlers()`. Both consumer
 entry points call `register_runtime_handlers()` before starting consumption;
 importing a router no longer installs handlers. Its old no-delay recovery policy,
 lock grace period, progress steps and missing/archived-agent behavior are retained.

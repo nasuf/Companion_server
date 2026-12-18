@@ -8,7 +8,7 @@ preservation of the previous report. Pytest runs every case in the release gate.
 Run with an isolated checkout without `.env`:
 
 ```
-python -m evals.temporal_contract.run_eval --output /absolute/new/report.json
+python -m evals.temporal.contract.run_eval --output /absolute/new/report.json
 ```
 
 To compare a previous checkout, invoke this runner with `--source-root` pointing
