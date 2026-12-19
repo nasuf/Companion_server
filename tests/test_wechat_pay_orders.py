@@ -88,7 +88,9 @@ def no_side_effects(monkeypatch):
     monkeypatch.setattr(orders.wallet, "ensure_wallet", fake_ensure)
     monkeypatch.setattr(orders, "recompute_vip_entitlements", fake_recompute)
     monkeypatch.setattr(
-        orders, "fire_background", lambda coro: (coro.close(), calls["background"].append(1))
+        orders,
+        "fire_background",
+        lambda coro: (calls["background"].append(coro.__qualname__), coro.close()),
     )
     return calls
 
@@ -196,8 +198,8 @@ async def test_vip_order_recomputes_entitlement_in_same_transaction(
     assert result["status"] == "granted"
     assert no_side_effects["recompute"] == ["user-1"]
     assert no_side_effects["credit"] == []
-    # VIP 到账后触发当月权益发放。
-    assert no_side_effects["background"] == [1]
+    # VIP 到账后触发当月权益发放，并推送管理员收款通知。
+    assert no_side_effects["background"] == ["_grant_vip_monthly_safe", "notify_payment_succeeded"]
 
 
 async def test_trial_order_marks_trial_used(monkeypatch, no_side_effects):

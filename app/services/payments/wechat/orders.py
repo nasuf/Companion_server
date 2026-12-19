@@ -25,6 +25,7 @@ from app.services.payments.wechat.errors import (
     WechatPayUnknownProductError,
     WechatPayUpstreamError,
 )
+from app.services.payments import admin_alerts
 from app.services.runtime.tasks import fire_background
 from app.services.vip import grants as vip_grants
 from app.services.vip.entitlements import recompute_vip_entitlements
@@ -309,6 +310,7 @@ async def settle_paid_order(
     granted_now = False
     user_id: str | None = None
     grants_vip = False
+    product_id = ""
 
     async with db.tx() as tx:
         rows = await tx.query_raw(
@@ -331,6 +333,7 @@ async def settle_paid_order(
         vip_days = int(_field(order, "vip_days") or 0)
         ticket_amount = int(_field(order, "ticket_amount") or 0)
         grants_vip = vip_days > 0
+        product_id = str(_field(order, "product_id"))
 
         if status in _NO_GRANT_STATUSES:
             return {"status": status, "replay": True}
@@ -480,6 +483,15 @@ async def settle_paid_order(
     if granted_now and grants_vip and user_id is not None:
         # 与 Apple 侧一致：VIP 到账后立即发当月权益，失败不影响已生效 VIP。
         fire_background(_grant_vip_monthly_safe(user_id))
+    if granted_now and user_id is not None:
+        product = catalog.product_for(product_id)
+        fire_background(admin_alerts.notify_payment_succeeded(
+            provider=catalog.PROVIDER_WECHAT,
+            order_id=out_trade_no,
+            user_id=user_id,
+            amount_text=admin_alerts.fen_text(paid_amount_fen or 0),
+            product_title=product.title if product else product_id,
+        ))
 
     logger.info(
         "wechat pay grant ok order=%s user=%s",
