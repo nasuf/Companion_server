@@ -483,15 +483,15 @@ async def settle_paid_order(
     if granted_now and grants_vip and user_id is not None:
         # 与 Apple 侧一致：VIP 到账后立即发当月权益，失败不影响已生效 VIP。
         fire_background(_grant_vip_monthly_safe(user_id))
-    if granted_now and user_id is not None:
-        product = catalog.product_for(product_id)
-        fire_background(admin_alerts.notify_payment_succeeded(
-            provider=catalog.PROVIDER_WECHAT,
-            order_id=out_trade_no,
-            user_id=user_id,
-            amount_text=admin_alerts.fen_text(paid_amount_fen or 0),
-            product_title=product.title if product else product_id,
-        ))
+    # 走到这里一定是本次调用刚置为 granted：回放与校验失败都已提前返回。
+    product = catalog.product_for(product_id)
+    fire_background(admin_alerts.notify_payment_succeeded(
+        provider=catalog.PROVIDER_WECHAT,
+        order_id=out_trade_no,
+        user_id=user_id,
+        amount_text=admin_alerts.fen_text(paid_amount_fen or 0),
+        product_title=product.title if product else product_id,
+    ))
 
     logger.info(
         "wechat pay grant ok order=%s user=%s",

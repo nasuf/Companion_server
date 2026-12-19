@@ -607,3 +607,27 @@ async def test_first_trial_is_granted_and_marks_the_flag(monkeypatch):
     executed = [q for kind, q in fake.calls if kind == "e"]
     assert any("vip_trial_used = TRUE" in q for q in executed)
     assert any("status = 'granted'" in q for q in executed)
+
+
+@pytest.mark.asyncio
+async def test_production_grant_alerts_admins_but_sandbox_does_not(monkeypatch):
+    monkeypatch.setattr(grant.wallet, "credit_tickets", AsyncMock())
+    alert = AsyncMock()
+    monkeypatch.setattr(grant.admin_alerts, "notify_payment_succeeded", alert)
+
+    sandbox = _FakeDb(existing=None)
+    payload = _payload("com.bansheng.ticket.80", txn="txn-sb")
+    _wire(monkeypatch, sandbox, fetch_payload=payload)
+    await grant.record_and_grant("u1", payload, "Sandbox", grant.catalog.product_for("com.bansheng.ticket.80"))
+    assert grant._bg_coros_for_tests == []
+
+    prod = _FakeDb(existing=None)
+    payload = _payload("com.bansheng.ticket.80", txn="txn-prod", quantity=2)
+    payload.price, payload.currency = 8000, "CNY"
+    _wire(monkeypatch, prod, fetch_payload=payload)
+    await grant.record_and_grant("u1", payload, "Production", grant.catalog.product_for("com.bansheng.ticket.80"))
+    assert len(grant._bg_coros_for_tests) == 1
+    await grant._bg_coros_for_tests.pop()
+    alert.assert_awaited_once_with(
+        provider="apple", order_id="txn-prod", user_id="u1", amount_text="16元", product_title="80 钞票",
+    )

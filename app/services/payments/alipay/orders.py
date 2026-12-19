@@ -404,7 +404,8 @@ async def settle_paid_order(
     if granted_now and grants_vip and user_id is not None:
         # 与 Apple / 微信一致：VIP 到账后立即发当月权益，失败不影响已生效 VIP。
         fire_background(_grant_vip_monthly_safe(user_id))
-    if granted_now and user_id is not None and not settings.alipay_use_sandbox:
+    # 走到这里一定是本次调用刚置为 granted；沙箱联调不是真实收款，不推。
+    if not settings.alipay_use_sandbox:
         product = catalog.product_for(product_id)
         fire_background(admin_alerts.notify_payment_succeeded(
             provider=catalog.PROVIDER_ALIPAY,

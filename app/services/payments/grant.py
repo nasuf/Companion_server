@@ -321,8 +321,8 @@ async def record_and_grant(
     # 后台执行以缩短 verify 热路径；失败不影响已生效 VIP（cron 会补发）。
     if granted_now and product.grants_vip:
         fire_background(_grant_vip_monthly_safe(user_id))
-    # 沙箱交易（TestFlight / 审核）不是真实收款，不打扰管理员。
-    if granted_now and environment == "Production":
+    # 走到这里一定是本次调用刚置为 granted。沙箱交易（TestFlight / 审核）不是真实收款，不打扰管理员。
+    if environment == "Production":
         fire_background(admin_alerts.notify_payment_succeeded(
             provider="apple",
             order_id=transaction_id,
