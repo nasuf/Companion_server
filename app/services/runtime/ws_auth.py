@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from typing import Literal
 
 from app.config import settings
 from app.redis_client import get_redis
@@ -15,6 +16,7 @@ CHAT_PROTOCOL = "companion.chat.v1"
 TICKET_PROTOCOL_PREFIX = "companion.ticket."
 TICKET_TTL_SECONDS = 60
 _TICKET_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+_DEVICE_PATTERN = re.compile(r"[A-Za-z0-9_-]{32}\Z")
 _RATE_LIMIT = """
 local n = redis.call('INCR', KEYS[1])
 if n == 1 then redis.call('EXPIRE', KEYS[1], 60) end
@@ -39,10 +41,13 @@ class SocketPrincipal:
     user_id: str
     role: str
     expires_at: float
+    desktop_id: str | None = None
 
 
-def _key(ticket: str) -> str:
-    return "ws:ticket:" + hashlib.sha256(ticket.encode()).hexdigest()
+def _key(ticket: str, *, desktop: bool = False) -> str:
+    # Older workers and the text/admin sockets can only see ordinary tickets.
+    prefix = "ws:desktop-voice:" if desktop else "ws:ticket:"
+    return prefix + hashlib.sha256(ticket.encode()).hexdigest()
 
 
 def _claims(payload: dict) -> SocketPrincipal:
@@ -54,20 +59,27 @@ def _claims(payload: dict) -> SocketPrincipal:
     return SocketPrincipal(sub, role, float(exp))
 
 
-async def issue_ticket(conversation_id: str, payload: dict) -> dict:
+async def issue_ticket(conversation_id: str, payload: dict, *, desktop_id: str | None = None) -> dict:
     principal = _claims(payload)
+    if desktop_id is not None and (
+        principal.role != "user" or not isinstance(desktop_id, str) or not _DEVICE_PATTERN.fullmatch(desktop_id)
+    ):
+        raise TicketInvalid()
     now = time.time()
     expires_at = min(now + TICKET_TTL_SECONDS, principal.expires_at)
     ticket = secrets.token_urlsafe(32)
-    value = json.dumps({"conversation_id": conversation_id, "sub": principal.user_id,
-                        "role": principal.role, "exp": principal.expires_at,
-                        "ticket_exp": expires_at})
+    claims = {"conversation_id": conversation_id, "sub": principal.user_id,
+              "role": principal.role, "exp": principal.expires_at, "ticket_exp": expires_at}
+    if desktop_id is not None:
+        claims["desktop_id"] = desktop_id
+    value = json.dumps(claims)
     try:
         redis = await get_redis()
         rate_key = "ws:ticket-rate:" + hashlib.sha256(principal.user_id.encode()).hexdigest()
         if await redis.eval(_RATE_LIMIT, 1, rate_key) > 60:
             raise TicketRateLimited()
-        if not await redis.set(_key(ticket), value, ex=max(1, math.ceil(expires_at-now)), nx=True):
+        key = _key(ticket, desktop=desktop_id is not None)
+        if not await redis.set(key, value, ex=max(1, math.ceil(expires_at-now)), nx=True):
             raise TicketUnavailable()
     except (TicketRateLimited, TicketUnavailable):
         raise
@@ -77,12 +89,17 @@ async def issue_ticket(conversation_id: str, payload: dict) -> dict:
             "protocol": CHAT_PROTOCOL}
 
 
-async def consume_ticket(ticket: str, conversation_id: str) -> SocketPrincipal:
+async def consume_ticket(
+    ticket: str, conversation_id: str, endpoint: Literal["chat", "voice"] = "chat",
+) -> SocketPrincipal:
     if not isinstance(ticket, str) or not _TICKET_PATTERN.fullmatch(ticket):
         raise TicketInvalid()
     try:
         redis = await get_redis()
         value = await redis.getdel(_key(ticket))  # Single atomic operation across workers.
+        desktop = value is None and endpoint == "voice"
+        if desktop:
+            value = await redis.getdel(_key(ticket, desktop=True))
     except Exception:
         raise TicketUnavailable() from None
     try:
@@ -91,7 +108,15 @@ async def consume_ticket(ticket: str, conversation_id: str) -> SocketPrincipal:
                 or not isinstance(data.get("ticket_exp"), (int, float))
                 or not math.isfinite(data["ticket_exp"]) or data["ticket_exp"] <= time.time()):
             raise TicketInvalid()
-        return _claims(data)
+        principal = _claims(data)
+        if desktop:
+            device = data.get("desktop_id")
+            if principal.role != "user" or not isinstance(device, str) or not _DEVICE_PATTERN.fullmatch(device):
+                raise TicketInvalid()
+            return SocketPrincipal(principal.user_id, principal.role, principal.expires_at, device)
+        if "desktop_id" in data:
+            raise TicketInvalid()
+        return principal
     except (ValueError, TypeError, KeyError):
         raise TicketInvalid() from None
 

@@ -53,6 +53,7 @@ from app.services.runtime_config import get_effective_realtime_model
 from app.services.speech_output.voices import ensure_agent_voice
 from app.services.runtime.ws_auth import (
     CHAT_PROTOCOL,
+    SocketPrincipal,
     TicketInvalid,
     TicketUnavailable,
     consume_ticket,
@@ -70,6 +71,23 @@ _MAX_CALL_SECONDS = 28 * 60
 _EXPIRY_WARNING_SECONDS = 60
 # Idle timeout: close if no audio or event for this long
 _IDLE_TIMEOUT_SECONDS = 120
+_DESKTOP_CHECK_SECONDS = 3
+
+
+async def _desktop_access(principal: SocketPrincipal, conversation_id: str, *, verify_owner: bool) -> bool:
+    """An unexpired ticket alone must not survive revocation on the phone."""
+    from app.services.desktop_login import desktop_session_active
+
+    if not principal.desktop_id or principal.expires_at <= time.time():
+        return False
+    try:
+        async with asyncio.timeout(2):
+            return await desktop_session_active(
+                principal.user_id, principal.desktop_id, conversation_id, verify_owner=verify_owner,
+            )
+    except Exception:
+        logger.warning("[realtime-voice] desktop authorization check unavailable")
+        return False
 
 
 @router.websocket("/ws/voice/{conversation_id}")
@@ -82,7 +100,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         ticket = offered_ticket(websocket.scope.get("subprotocols", []))
         if not origin_allowed(websocket.headers.get("origin")):
             raise TicketInvalid()
-        principal = await consume_ticket(ticket, conversation_id)
+        principal = await consume_ticket(ticket, conversation_id, "voice")
     except TicketInvalid:
         await websocket.close(code=4401, reason="authentication_required")
         return
@@ -90,6 +108,11 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         await websocket.close(code=1011, reason="authentication_unavailable")
         return
 
+    desktop = principal if getattr(principal, "desktop_id", None) else None
+    if desktop and not await _desktop_access(desktop, conversation_id, verify_owner=True):
+        await websocket.close(code=4401, reason="desktop_authorization_ended")
+        return
+    platform = "desktop" if desktop else _client_platform(websocket)
     conv = await db.conversation.find_unique(
         where={"id": conversation_id},
         include={"agent": True},
@@ -119,15 +142,16 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         await websocket.close(code=4401, reason="authentication_required")
         return
     from app.services.identity import realname
-    if await realname.chat_block_reason(principal.user_id, role=principal.role):
+    if await realname.chat_block_reason(principal.user_id, role=None if desktop else principal.role):
         await websocket.close(code=4403, reason="realname_required")
         return
     from app.services.authenticity import chat_block
     if await chat_block.is_blocked(conv.userId, role=principal.role):
         await websocket.close(code=4403, reason="ai_relay_blocked")
         return
-    # 全局开关关闭时不建立新通话：旧版客户端仍可能有入口，服务端是最后一道闸。
-    if not await is_voice_call_enabled():
+    # Desktop eligibility was checked from its single-use grant above. A query
+    # string or an ordinary chat ticket can never opt into that separate gate.
+    if not desktop and not await is_voice_call_enabled():
         await websocket.close(code=4403, reason="voice_call_disabled")
         return
 
@@ -153,7 +177,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     try:
         logger.info(
             "[realtime-voice] call starting conv=%s user=%s agent=%s platform=%s",
-            conversation_id[:8], conv.userId[:8], str(conv.agent.id)[:8], _client_platform(websocket),
+            conversation_id[:8], conv.userId[:8], str(conv.agent.id)[:8], platform,
         )
         persona, instructions, history, greet_cue = await load_call_context(
             agent=conv.agent,
@@ -182,6 +206,9 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 vad_threshold=settings.dashscope_realtime_vad_threshold,
                 temperature=settings.dashscope_realtime_temperature,
             )
+            if desktop and not await _desktop_access(desktop, conversation_id, verify_owner=True):
+                await _fail(websocket, "desktop_authorization_ended", "请用伴生 App 重新扫码授权")
+                return
             from app.services.realtime_voice.call_stats import CallStats
             bridge = _bridge(
                 sock=sock,
@@ -194,7 +221,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 greet_cue=greet_cue,
                 earlier_replies=[t["text"] for t in history if t["role"] == "assistant"],
                 stats=CallStats(
-                    platform=_client_platform(websocket), model=model,
+                    platform=platform, model=model,
                     vad_threshold=settings.dashscope_realtime_vad_threshold,
                     silence_ms=settings.dashscope_realtime_silence_ms,
                 ),
@@ -215,6 +242,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 bridge=bridge,
                 conversation_id=conversation_id,
                 token=token,
+                desktop=desktop,
             )
     except RealtimeSetupError as exc:
         logger.warning("[realtime-voice] setup failed: %s", exc)
@@ -416,7 +444,10 @@ def _bridge(
 # Pump loop
 # ---------------------------------------------------------------------------
 
-async def _run_pumps(*, websocket, sock, bridge, conversation_id: str, token: str) -> None:
+async def _run_pumps(
+    *, websocket, sock, bridge, conversation_id: str, token: str,
+    desktop: SocketPrincipal | None = None,
+) -> None:
     """Run client, provider, refresh and idle-timeout pumps concurrently."""
 
     last_activity = time.monotonic()
@@ -463,6 +494,14 @@ async def _run_pumps(*, websocket, sock, bridge, conversation_id: str, token: st
                 })
                 return
 
+    async def watch_desktop(grant: SocketPrincipal):
+        checks = 0
+        while True:
+            await asyncio.sleep(min(_DESKTOP_CHECK_SECONDS, max(0, grant.expires_at - time.time())))
+            checks += 1
+            if not await _desktop_access(grant, conversation_id, verify_owner=checks % 10 == 0):
+                return
+
     max_seconds = min(
         settings.dashscope_realtime_max_seconds,
         _MAX_CALL_SECONDS,
@@ -474,17 +513,20 @@ async def _run_pumps(*, websocket, sock, bridge, conversation_id: str, token: st
         asyncio.create_task(refresh()),
         asyncio.create_task(idle_watchdog()),
     }
-    done, pending = await asyncio.wait(
-        tasks,
-        timeout=max_seconds,
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    if not done:
-        # Timed out — send expiry warning
+    authorization = asyncio.create_task(watch_desktop(desktop)) if desktop else None
+    if authorization:
+        tasks.add(authorization)
+    try:
+        done, _ = await asyncio.wait(tasks, timeout=max_seconds, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if authorization in done:
+        await _send(websocket, {"type": "error", "code": "desktop_authorization_ended"})
+    elif not done:
         await _send(websocket, {"type": "session.expiring"})
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
     for task in done:
         if task.cancelled():
             continue
@@ -501,6 +543,10 @@ async def _accounts_current(principal, owner_id: str) -> bool:
     owner = await db.user.find_unique(where={"id": owner_id})
     if not owner or owner.status != "active" or owner.archivedAt is not None:
         return False
+    if getattr(principal, "desktop_id", None):
+        # The desktop grant has already checked the owner role and lifecycle.
+        # Even when that owner is an admin the device is only an ordinary user.
+        return principal.user_id == owner_id and principal.role == "user" and owner.role in ("user", "admin")
     if principal.user_id == owner_id:
         return owner.role == principal.role
     actor = await db.user.find_unique(where={"id": principal.user_id})

@@ -14,6 +14,15 @@ console (系统设置). Reads are uncached and a read failure counts as off. Cli
 `GET /chat/features` to show or hide the call button; iOS and Android follow the same
 switch.
 
+The paired desktop supports a separate single-account trial. The Redis key
+`desktop:voice:pilot:v1` holds only the lowercase SHA-256 hex digest of the
+verified internal user ID, never a display name. While set, paired desktop voice
+requires that exact account. Leave the global switch off for a private trial.
+Removing the key ends trial access. With no key, ordinary users follow the global
+switch and admins are ineligible for desktop pairing. The trial never changes
+the phone voice feature or grants administrative rights. Recheck the configured
+account after Redis maintenance. A failed Redis check stops desktop access.
+
 ## Entry checks (in order)
 
 Ticket (4401) → conversation exists (4004) → ownership (4403
@@ -45,3 +54,33 @@ sees a generic error, not the reason.
 
 `DASHSCOPE_API_KEY` and the optional `DASHSCOPE_WORKSPACE_ID`. Voice messages in text
 chat (ASR) use `DASHSCOPE_ASR_*` and `CHAT_VOICE_*`; see `docs/FUN_ASR_FLASH.md`.
+
+## Desktop pairing
+
+Deploy the desktop login API and voice workers together before enabling the new
+mobile and macOS clients. The routes below use the existing API base and the
+same Redis as the voice workers. No database migration or prompt change is needed.
+
+1. The Mac calls POST `/auth/desktop/start`. It keeps the polling secret in
+   memory and encodes only `bansheng://desktop-login/<session_id>` in a QR.
+   The request expires in 120 seconds. POST `/poll` and `/cancel` under the
+   same prefix require both the ID and the separate secret in the JSON body.
+2. An authenticated phone calls POST `/inspect`, shows the current agent
+   and six-digit comparison code, and explicitly calls `/approve` or `/deny`.
+   Approval replaces the prior device. Only the originating Mac may redeem
+   the result once. The resulting opaque credential expires at the earlier of
+   the phone JWT deadline and 24 hours. Pairing does not sign into a full
+   account or cancel an account-deletion request.
+3. The device bearer is accepted only by POST `/ticket` and `/logout`.
+   Only the voice socket reads the separate single-use desktop ticket namespace.
+   The owner's actual role determines the existing real-name policy. Even a
+   trial admin receives a user-only ticket for their own character. Account,
+   relay blocking, desktop eligibility and concurrency checks still apply.
+   The phone uses GET `/active` and POST `/revoke` with the displayed device ID.
+   Replacing or revoking a grant invalidates unconsumed voice tickets as well.
+4. The voice worker checks the grant at handshake and again before ready.
+   During calls it checks Redis every 3 seconds and rechecks SQL ownership and
+   lifecycle generations every tenth check. A failed check ends the call.
+   Existing call diagnostics mark these sessions as `desktop` based on the
+   validated ticket. Operators should use the existing bounded call baseline.
+   Never log request bodies, authorization headers, codes, tickets or tokens.
