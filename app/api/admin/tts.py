@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
+from datetime import timedelta
 
 from fastapi import (
     APIRouter,
@@ -12,6 +14,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import Response
+from prisma.errors import RawQueryError
 from pydantic import BaseModel, Field
 
 from app.api.jwt_auth import require_admin_jwt
@@ -93,13 +96,14 @@ def _validate_instruction(value: str | None) -> str | None:
     ):
         raise HTTPException(
             status_code=422,
-            detail="风格指令超过 100 个计费字符（汉字按 2 个计算）",
+            detail="风格指令超过 100 个字符（汉字按 2 个计算）",
         )
     return cleaned
 
 
-async def _voice_profile(profile_id: str, *, require_enabled: bool) -> dict:
-    rows = await db.query_raw(
+async def _voice_profile(profile_id: str, *, require_enabled: bool, tx=None) -> dict:
+    database = tx if tx is not None else db
+    rows = await database.query_raw(
         """
         SELECT id, display_name, provider, model, voice_id, gender, source,
                enabled, is_default, provider_request_id, consent_confirmed_at,
@@ -107,7 +111,7 @@ async def _voice_profile(profile_id: str, *, require_enabled: bool) -> dict:
         FROM tts_voice_profiles
         WHERE id = $1
         LIMIT 1
-        """,
+        """ + (" FOR UPDATE" if tx is not None else ""),
         profile_id,
     )
     if not rows:
@@ -214,11 +218,34 @@ async def list_voice_profiles() -> dict:
     return {"voices": await _voice_list()}
 
 
+async def _lock_voice_library(tx) -> None:
+    # Serialize the infrequent admin changes to pool membership and defaults.
+    # Ordinary reads and draws do not need this lock.
+    await tx.query_raw(
+        "SELECT pg_advisory_xact_lock(hashtextextended('tts:voice-library', 0))::text"
+    )
+
+
+async def _require_another_enabled_voice(tx, current: dict) -> None:
+    rows = await tx.query_raw(
+        """
+        SELECT 1 FROM tts_voice_profiles
+        WHERE provider = $1 AND model = $2 AND gender = $3
+          AND enabled AND id <> $4 AND btrim(voice_id) <> ''
+        LIMIT 1
+        """,
+        TTS_PROVIDER, TTS_MODEL, current["gender"], current["id"],
+    )
+    if not rows:
+        raise HTTPException(status_code=409, detail="每个性别至少需要保留一个启用音色")
+
+
 @router.put("/voices/{profile_id}/default")
 async def set_default_voice_profile(profile_id: str) -> dict:
     """New agents of this gender bind to it; existing agents keep theirs."""
-    current = await _voice_profile(profile_id, require_enabled=True)
     async with db.tx() as tx:
+        await _lock_voice_library(tx)
+        current = await _voice_profile(profile_id, require_enabled=True, tx=tx)
         # Clear first: the partial unique index allows one default per gender.
         await tx.execute_raw(
             """
@@ -284,81 +311,83 @@ async def update_voice_profile(
     profile_id: str,
     payload: VoiceProfilePatch,
 ) -> dict:
-    current = await _voice_profile(profile_id, require_enabled=False)
-    gender = payload.gender or str(current.get("gender") or "")
-    if gender not in {"female", "male"}:
-        raise HTTPException(status_code=422, detail="gender 必须是 female 或 male")
-    enabled = (
-        payload.enabled
-        if payload.enabled is not None
-        else bool(current.get("enabled"))
-    )
-    current_gender = str(current.get("gender") or "")
-    if current.get("is_default") and (not enabled or gender != current_gender):
-        raise HTTPException(
-            status_code=409,
-            detail="默认音色不能停用或改性别，请先把其他音色设为默认",
-        )
-    leaving_current_pool = bool(current.get("enabled")) and (
-        not enabled or gender != current_gender
-    )
-    if leaving_current_pool:
-        rows = await db.query_raw(
+    async with db.tx() as tx:
+        await _lock_voice_library(tx)
+        current = await _voice_profile(profile_id, require_enabled=False, tx=tx)
+        gender = payload.gender or current["gender"]
+        if gender not in {"female", "male"}:
+            raise HTTPException(status_code=422, detail="gender 必须是 female 或 male")
+        enabled = payload.enabled if payload.enabled is not None else current["enabled"]
+        if not enabled or gender != current["gender"]:
+            if current["is_default"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="默认音色不能停用或改性别，请先把其他音色设为默认",
+                )
+            if current["enabled"]:
+                await _require_another_enabled_voice(tx, current)
+        rows = await tx.query_raw(
             """
-            SELECT COUNT(*)::int AS count
-            FROM tts_voice_profiles
-            WHERE provider = $1 AND model = $2 AND gender = $3
-              AND enabled = true AND id <> $4
+            UPDATE tts_voice_profiles
+            SET display_name = $1, gender = $2, enabled = $3, updated_at = NOW()
+            WHERE id = $4
+            RETURNING *
             """,
-            TTS_PROVIDER,
-            TTS_MODEL,
-            current_gender,
-            profile_id,
+            (payload.display_name or current["display_name"]).strip(),
+            gender, enabled, profile_id,
         )
-        if int(rows[0].get("count") or 0) <= 0:
-            raise HTTPException(
-                status_code=409,
-                detail="每个性别至少需要保留一个启用音色",
+        return dict(rows[0])
+
+
+async def _require_unbound_voice(tx, voice_id: str) -> None:
+    if await tx.query_raw(
+        "SELECT 1 FROM ai_agents WHERE tts_voice_id = $1 LIMIT 1", voice_id,
+    ):
+        raise HTTPException(status_code=409, detail="该音色仍被 Agent 使用")
+
+
+async def _prepare_clone_deletion(profile_id: str) -> str:
+    # The row lock pairs with FOR SHARE in both assignment paths. Check owners
+    # *after* acquiring it so a concurrent winner is visible in a new snapshot.
+    async with db.tx() as tx:
+        await _lock_voice_library(tx)
+        current = await _voice_profile(profile_id, require_enabled=False, tx=tx)
+        if current["source"] == "system":
+            raise HTTPException(status_code=409, detail="系统音色不能删除")
+        if current.get("is_default"):
+            raise HTTPException(status_code=409, detail="默认音色不能删除")
+        await _require_unbound_voice(tx, current["voice_id"])
+        if current["enabled"]:
+            await _require_another_enabled_voice(tx, current)
+            # A timeout can mean the provider already deleted the clone.
+            # Quarantine it before the external call, even if we must retry.
+            await tx.execute_raw(
+                "UPDATE tts_voice_profiles SET enabled = false, updated_at = NOW() WHERE id = $1",
+                profile_id,
             )
-    rows = await db.query_raw(
-        """
-        UPDATE tts_voice_profiles
-        SET display_name = $1, gender = $2, enabled = $3, updated_at = NOW()
-        WHERE id = $4
-        RETURNING *
-        """,
-        (payload.display_name or str(current.get("display_name") or "")).strip(),
-        gender,
-        enabled,
-        profile_id,
-    )
-    return dict(rows[0])
+        return current["voice_id"]
 
 
 @router.delete("/voices/{profile_id}")
 async def delete_voice_profile(profile_id: str) -> dict[str, str]:
-    current = await _voice_profile(profile_id, require_enabled=False)
-    if current.get("source") == "system":
-        raise HTTPException(status_code=409, detail="系统音色不能删除")
-    if current.get("is_default"):
-        raise HTTPException(status_code=409, detail="默认音色不能删除")
-    count_rows = await db.query_raw(
-        "SELECT COUNT(*)::int AS count FROM ai_agents WHERE tts_voice_id = $1",
-        str(current.get("voice_id") or ""),
-    )
-    if int(count_rows[0].get("count") or 0) > 0:
-        raise HTTPException(status_code=409, detail="该音色仍被 Agent 使用")
-    # Delete at DashScope first: a library row without a provider voice is
-    # harmless, a provider voice without a row is a leaked clone slot.
-    try:
-        await delete_cloned_voice(str(current.get("voice_id") or ""))
-    except SpeechSynthesisError as exc:
-        logger.warning("[TTS-VOICE] provider deletion failed: %s", exc)
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
-    await db.execute_raw(
-        "DELETE FROM tts_voice_profiles WHERE id = $1",
-        profile_id,
-    )
+    voice_id = await _prepare_clone_deletion(profile_id)
+    # Only lock this now-disabled row during the bounded provider request.
+    # Re-enabling between phases cancels deletion. Retrying is safe because
+    # the provider's VoiceNotFound response is treated as success.
+    async with db.tx(timeout=timedelta(seconds=15)) as tx:
+        current = await _voice_profile(profile_id, require_enabled=False, tx=tx)
+        if current["enabled"] or current["voice_id"] != voice_id:
+            raise HTTPException(status_code=409, detail="音色状态已变化，请刷新后重试")
+        # It could have been re-enabled, assigned, and disabled again in
+        # the short window between transactions.
+        await _require_unbound_voice(tx, voice_id)
+        try:
+            async with asyncio.timeout(10):
+                await delete_cloned_voice(voice_id)
+        except (SpeechSynthesisError, TimeoutError) as exc:
+            logger.warning("[TTS-VOICE] provider deletion failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=502, detail="删除未确认，音色已停用，请重试删除") from exc
+        await tx.execute_raw("DELETE FROM tts_voice_profiles WHERE id = $1", profile_id)
     return {"status": "ok"}
 
 
@@ -396,6 +425,7 @@ async def clone_voice_profile(
     except SpeechSynthesisError as exc:
         logger.warning("[TTS-VOICE] provider enrollment failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    profile_id = str(uuid.uuid4())
     try:
         rows = await db.query_raw(
             """
@@ -408,9 +438,10 @@ async def clone_voice_profile(
                 $1, $2, $3, $4, $5, $6, 'cloned',
                 true, $7, timezone('UTC', statement_timestamp()), $8, NOW(), NOW()
             )
+            ON CONFLICT (provider, model, voice_id) DO NOTHING
             RETURNING *
             """,
-            str(uuid.uuid4()),
+            profile_id,
             clean_display_name[:80],
             TTS_PROVIDER,
             TTS_MODEL,
@@ -420,7 +451,28 @@ async def clone_voice_profile(
             str(admin.get("sub") or ""),
         )
     except Exception as exc:
-        # Roll the clone back so the account's clone slots do not leak.
+        # Only compensate a definite SQL rejection. A lost acknowledgement
+        # can follow a committed insert, and deleting that voice would also
+        # break agents that have already been assigned to it.
+        if not isinstance(exc, RawQueryError):
+            try:
+                saved = await db.query_raw(
+                    """SELECT * FROM tts_voice_profiles
+                       WHERE id=$1 AND provider=$2 AND model=$3 AND voice_id=$4""",
+                    profile_id, TTS_PROVIDER, TTS_MODEL, result.voice_id,
+                )
+            except Exception:
+                saved = []
+            if saved:
+                return dict(saved[0])
+            logger.error(
+                "[TTS-VOICE] enrollment save unconfirmed profile_id=%s voice_id=%s",
+                profile_id, result.voice_id,
+            )
+            raise HTTPException(
+                status_code=503,
+                detail="音色保存结果待确认，请先刷新音色库核对",
+            ) from exc
         logger.exception(
             "[TTS-VOICE] enrollment persistence failed; deleting provider voice_id=%s",
             result.voice_id,
@@ -436,6 +488,9 @@ async def clone_voice_profile(
             status_code=503,
             detail="音色保存失败，请重试",
         ) from exc
+    if not rows:
+        # Never compensate a duplicate by deleting another agent's voice.
+        raise HTTPException(status_code=409, detail="该音色已在音色库中，请刷新后查看")
     logger.info("[TTS-VOICE] enrollment created voice_id=%s", result.voice_id)
     return dict(rows[0])
 
@@ -452,7 +507,7 @@ async def update_agent_tts_config(
 ) -> dict:
     profile = await _voice_profile(
         payload.voice_profile_id,
-        require_enabled=True,
+        require_enabled=False,
     )
     instruction = _validate_instruction(payload.instruction)
     keep_probability = "output_probability" not in payload.model_fields_set
@@ -467,7 +522,12 @@ async def update_agent_tts_config(
             tts_emotion_scale = $6,
             tts_output_probability = CASE WHEN $8 THEN tts_output_probability ELSE $9::int END,
             updated_at = NOW()
-        WHERE id = $7
+        WHERE id = $7 AND EXISTS (
+            SELECT 1 FROM tts_voice_profiles v
+            WHERE v.id = $10 AND v.voice_id = $1 AND v.provider = $11 AND v.model = $12
+              AND (v.enabled OR ai_agents.tts_voice_id = v.voice_id)
+            FOR SHARE
+        )
         """,
         str(profile.get("voice_id") or ""),
         payload.rate,
@@ -478,9 +538,14 @@ async def update_agent_tts_config(
         agent_id,
         keep_probability,
         payload.output_probability,
+        payload.voice_profile_id,
+        TTS_PROVIDER,
+        TTS_MODEL,
     )
     if not changed:
-        raise HTTPException(status_code=404, detail="Agent not found")
+        if not await db.query_raw("SELECT 1 FROM ai_agents WHERE id = $1", agent_id):
+            raise HTTPException(status_code=404, detail="Agent not found")
+        raise HTTPException(status_code=422, detail="音色已停用或不可用，请刷新后重试")
     return await _agent_tts_response(agent_id)
 
 
@@ -491,14 +556,16 @@ async def preview_agent_tts(
 ) -> Response:
     profile = await _voice_profile(
         payload.voice_profile_id,
-        require_enabled=True,
+        require_enabled=False,
     )
     agent_rows = await db.query_raw(
-        "SELECT user_id FROM ai_agents WHERE id = $1 LIMIT 1",
+        "SELECT user_id, tts_voice_id FROM ai_agents WHERE id = $1 LIMIT 1",
         agent_id,
     )
     if not agent_rows:
         raise HTTPException(status_code=404, detail="Agent not found")
+    if not profile["enabled"] and profile["voice_id"] != agent_rows[0].get("tts_voice_id"):
+        raise HTTPException(status_code=422, detail="该音色已停用")
     try:
         model = await resolve_agent_tts_model()
     except SpeechSynthesisError as exc:

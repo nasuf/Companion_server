@@ -65,6 +65,10 @@ def test_wav_duration_and_framing():
     ("3点的会改到4点半了。", "3点的会改到4点半了，你记得别迟到。", False),
     ("我挺好的，就是有点想你了。", "刚下班到家，累瘫了。你今天怎么样？", False),
     ("", "你好", False),
+    ("我其实不想明天跟你一起去看电影", "我其实想明天跟你一起去看电影", False),
+    ("我在南门等你，下午三点见", "我在北门等你，下午三点见", False),
+    ("跑了35公里", "跑了3.5公里", False),
+    ("这个周六下午三点见", "这个周六下午3点见！", True),
 ])
 def test_read_back_must_match_the_text(spoken, text, ok):
     assert tts_client.read_back_matches(spoken, text) is ok
@@ -103,9 +107,8 @@ async def test_stylized_legacy_voice_is_migrated(monkeypatch):
     fake_db = SimpleNamespace(
         query_raw=AsyncMock(
             side_effect=[
-                [{"tts_voice_id": "Momo", "gender": "female"}],
-                [],
-                [{"voice_id": "longanlingxin"}],
+                [{"tts_voice_id": None, "gender": "female"}],
+                [{"tts_voice_id": "longanlingxin"}],
             ],
         ),
         execute_raw=AsyncMock(return_value=1),
@@ -120,10 +123,7 @@ async def test_stylized_legacy_voice_is_migrated(monkeypatch):
 
     assert await voices.ensure_agent_voice(agent) == "longanlingxin"
     assert agent.ttsVoiceId == "longanlingxin"
-    assert fake_db.execute_raw.await_args.args[1:3] == (
-        "longanlingxin",
-        "agent-1",
-    )
+    assert fake_db.query_raw.await_args.args[3:] == ("female", "agent-1")
 
 
 @pytest.mark.asyncio
@@ -142,7 +142,6 @@ async def test_agent_tts_settings_are_loaded_from_latest_db_row(monkeypatch):
                         "tts_emotion_scale": 0.7,
                     }
                 ],
-                [{"exists": 1}],
             ],
         ),
     )
@@ -167,7 +166,7 @@ def test_style_instruction_prioritizes_natural_conversation():
     plan = build_speech_plan("（生气地）别这样。", "愤怒", 80, instruction=None, enabled=True, scale=1.0)
     # Cues travel in the instruction: the reader would speak them aloud.
     assert plan.text == "别这样。"
-    assert plan.instruction.endswith("本句明显生气严肃。")
+    assert plan.instruction.endswith("自然流露不满，克制。")
 
 
 @pytest.mark.asyncio

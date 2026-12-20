@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import io
 import struct
 import wave
@@ -313,14 +314,19 @@ async def test_voice_profile_from_retired_provider_is_rejected(monkeypatch):
 
 
 def _clone_db():
-    return SimpleNamespace(
-        query_raw=AsyncMock(side_effect=[
-            [{"id": "p1", "provider": "dashscope", "model": "qwen3.8-omni-flash-realtime",
-              "voice_id": "qwen-omni-vc-companion-voice-1", "source": "cloned", "enabled": False}],
-            [{"count": 0}],
-        ]),
+    profile = {"id": "p1", "provider": "dashscope", "model": "qwen3.8-omni-flash-realtime",
+               "voice_id": "qwen-omni-vc-companion-voice-1", "source": "cloned", "enabled": False}
+
+    @asynccontextmanager
+    async def tx(**kwargs):
+        yield database
+
+    database = SimpleNamespace(
+        query_raw=AsyncMock(side_effect=[[], [profile], [], [profile], []]),
         execute_raw=AsyncMock(return_value=1),
+        tx=tx,
     )
+    return database
 
 
 @pytest.mark.asyncio

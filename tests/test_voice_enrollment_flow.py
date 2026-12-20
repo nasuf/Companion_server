@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from prisma.errors import RawQueryError
 
 from app.api.admin import tts
 
@@ -91,7 +92,7 @@ def test_enrollment_provider_failure_does_not_save_voice(enrollment_flow):
 
 def test_enrollment_database_failure_rolls_the_clone_back(enrollment_flow, caplog):
     flow = enrollment_flow
-    flow.database.query_raw.side_effect = RuntimeError("database unavailable")
+    flow.database.query_raw.side_effect = RawQueryError({})
 
     response = upload(flow)
 
@@ -103,8 +104,25 @@ def test_enrollment_database_failure_rolls_the_clone_back(enrollment_flow, caplo
 
 def test_a_failed_rollback_logs_the_orphaned_voice(enrollment_flow, caplog):
     flow = enrollment_flow
-    flow.database.query_raw.side_effect = RuntimeError("database unavailable")
+    flow.database.query_raw.side_effect = RawQueryError({})
     flow.remove.side_effect = tts.SpeechSynthesisError("offline")
 
     assert upload(flow).status_code == 503
     assert "orphaned provider voice_id=cloned-new" in caplog.text
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_uncertain_enrollment_never_deletes_a_potentially_committed_voice(enrollment_flow, recovered):
+    flow = enrollment_flow
+    flow.database.query_raw.side_effect = [
+        TimeoutError("lost acknowledgement"),
+        [flow.profile] if recovered else RuntimeError("unreachable"),
+    ]
+    response = upload(flow)
+    if recovered:
+        assert response.status_code == 200 and response.json() == flow.profile
+    else:
+        assert response.status_code == 503 and "待确认" in response.json()["detail"]
+    insert, read_back = flow.database.query_raw.await_args_list
+    assert insert.args[1] == read_back.args[1]
+    flow.remove.assert_not_awaited()

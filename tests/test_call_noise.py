@@ -11,6 +11,9 @@ from app.services.memory.recording.call_noise import CALL_CHANNEL, call_noise
 @pytest.mark.parametrize("side,content,reason", [
     # Synthetic paraphrases of the 2026-11-07 call noise, not real user text.
     ("user", "用户说自己这边听得清", "call_mechanics"),
+    ("user", "用户听到了声音", "call_mechanics"),
+    ("user", "用户测试信号", "call_mechanics"),
+    ("user", "用户听得到你的声音。", "call_mechanics"),
     ("user", "用户想测一下通话信号", "call_mechanics"),
     ("user", "用户说刚才断线了", "call_mechanics"),
     ("user", "用户说要挂电话了", "call_mechanics"),
@@ -29,6 +32,12 @@ def test_call_noise_is_recognised(side, content, reason):
 
 @pytest.mark.parametrize("side,content", [
     ("user", "用户家里养了一只狗"),
+    ("user", "用户现在做软件测试"),
+    ("user", "用户计划周日给妈妈打电话"),
+    ("user", "用户不喜欢在工作时间打电话"),
+    ("user", "用户在研究信号处理"),
+    ("user", "用户说听不懂粤语"),
+    ("user", "用户听到了楼下的声音"),
     ("user", "用户喜欢吃牛肉面"),
     ("user", "用户心情不好"),            # emotions stay
     ("user", "用户觉得对方说话很无聊"),

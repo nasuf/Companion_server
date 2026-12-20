@@ -17,8 +17,8 @@ import uuid
 from typing import Any
 
 from app.config import settings
+from app.services.speech_output.audio_contract import SAMPLE_RATE, output_audio_config
 
-SAMPLE_RATE = 24000
 MAX_CLIENT_PCM_BYTES = 256 * 1024
 
 # ---------------------------------------------------------------------------
@@ -78,7 +78,7 @@ def session_update_event(
         "voice": voice,
         "audio": {
             "input": {"format": {"type": "pcm", "sample_rate": SAMPLE_RATE}},
-            "output": {"format": {"type": "pcm", "sample_rate": SAMPLE_RATE}},
+            "output": output_audio_config(voice),
         },
         "turn_detection": {
             "type": "server_vad",

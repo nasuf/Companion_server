@@ -89,6 +89,44 @@ async def test_revoked_before_handshake_never_fetches_context(tickets, monkeypat
     assert access.await_args.kwargs == {"verify_owner": True}
 
 
+@pytest.mark.parametrize("still_authorized", [False, True])
+async def test_desktop_uses_agent_voice_and_rechecks_access_before_ready(monkeypatch, still_authorized):
+    from app.services.realtime_voice import call_stats
+    from app.services.speech_output.voices import AgentTtsSettings
+    from tests.test_realtime_voice import _FakeVoiceSocket, _endpoint_fixtures
+
+    agent = SimpleNamespace(id="agent-1", userId="user-1", status="active")
+    conv = SimpleNamespace(id="room", agent=agent, userId="user-1", isDeleted=False, workspaceId="w")
+    _endpoint_fixtures(monkeypatch, voice, conv)
+    grant = ws_auth.SocketPrincipal("user-1", "user", time.time() + 90, DEVICE)
+    access = AsyncMock(side_effect=[True, still_authorized])
+    monkeypatch.setattr(voice, "consume_ticket", AsyncMock(return_value=grant))
+    monkeypatch.setattr(voice, "_desktop_access", access)
+    monkeypatch.setattr(voice, "is_voice_call_enabled", AsyncMock(return_value=False))
+    monkeypatch.setattr(voice, "get_agent_tts_settings", AsyncMock(
+        return_value=AgentTtsSettings("Mia", 0.9, 40, "自然连读。", True, 1.0)))
+    monkeypatch.setattr(voice, "configure_session", AsyncMock())
+    monkeypatch.setattr(voice, "schedule_user_present", lambda _: None)
+    monkeypatch.setattr(voice, "release_call", AsyncMock())
+    monkeypatch.setattr(call_stats, "persist", AsyncMock())
+    monkeypatch.setattr(voice, "_run_pumps", AsyncMock())
+    socket = _FakeVoiceSocket()
+    await voice.voice_websocket(socket, "room")
+    assert access.await_count == 2
+    assert all(c.kwargs["verify_owner"] for c in access.await_args_list)
+    voice.consume_ticket.assert_awaited_once_with("ticket", "room", "voice")
+    voice.is_voice_call_enabled.assert_not_awaited()
+    voice.release_call.assert_awaited_once_with("room", "lock-token")
+    assert voice.configure_session.await_args.kwargs["voice"] == "Mia"
+    if still_authorized:
+        assert socket.sent[0]["type"] == "ready" and socket.sent[0]["voice"] == "Mia"
+        params = voice._run_pumps.await_args.kwargs
+        assert params["desktop"] is grant and params["bridge"].stats.platform == "desktop"
+    else:
+        assert [event["code"] for event in socket.sent] == ["desktop_authorization_ended"]
+        voice._run_pumps.assert_not_awaited()
+
+
 @pytest.mark.parametrize("state", ["expired", "revoked", "unavailable", "owner_changed"])
 async def test_revocation_cancels_both_live_audio_pumps(monkeypatch, state):
     from app.services import desktop_login
@@ -123,7 +161,8 @@ async def test_revocation_cancels_both_live_audio_pumps(monkeypatch, state):
     monkeypatch.setattr(desktop_login, "desktop_session_active", check)
     monkeypatch.setattr(voice, "_DESKTOP_CHECK_SECONDS", 0.001)
     socket = SimpleNamespace(receive=read, send_json=send)
-    await asyncio.wait_for(voice._run_pumps(websocket=socket, sock=provider(), bridge=None,
+    bridge = SimpleNamespace(provider_stalled=asyncio.Event())
+    await asyncio.wait_for(voice._run_pumps(websocket=socket, sock=provider(), bridge=bridge,
                                             conversation_id="room", token="lease", desktop=grant), 1)
     assert sent == [{"type": "error", "code": "desktop_authorization_ended"}]
     assert check.await_count == {"expired": 0, "owner_changed": 10}.get(state, 1)

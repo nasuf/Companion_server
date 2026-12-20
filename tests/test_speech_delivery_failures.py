@@ -98,7 +98,7 @@ async def test_proactive_save_failure_cleans_voice(monkeypatch, error):
 @pytest.mark.asyncio
 async def test_concurrent_voice_assignment_keeps_existing_admin_voice(monkeypatch):
     database = SimpleNamespace(
-        query_raw=AsyncMock(side_effect=[[{"voice_id": "random-voice"}], [{"tts_voice_id": "admin-voice"}]]),
+        query_raw=AsyncMock(side_effect=[[], [{"tts_voice_id": "admin-voice"}]]),
         execute_raw=AsyncMock(return_value=0),
     )
     monkeypatch.setattr(voices, "db", database)
@@ -149,3 +149,25 @@ async def test_ordinary_chat_save_failure_cleans_prepared_voice(monkeypatch, exe
         ):
             pass
     discard.assert_awaited_once_with(prepared)
+
+
+async def test_late_voice_never_answers_over_a_newer_user_turn(monkeypatch):
+    from app.services.chat import orchestrator as chat, reply_post_process
+    from app.services.relationship import ai_mood
+    from tests.graph_harness_support import configure_chat
+
+    io = configure_chat(monkeypatch)
+    prepared = prepared_voice()
+    monkeypatch.setattr(policy, "should_generate_voice", AsyncMock(return_value=True))
+    monkeypatch.setattr(delivery, "prepare_voice_output", AsyncMock(return_value=prepared))
+    monkeypatch.setattr(delivery, "discard_prepared_voice_output", AsyncMock())
+    monkeypatch.setattr(reply_post_process, "has_newer_user_message", AsyncMock(return_value=True))
+    monkeypatch.setattr(ai_mood, "save_ai_mood", AsyncMock())
+    with pytest.raises(reply_post_process.TurnSuperseded):
+        async for _ in chat.stream_chat_response(
+            "c-1", "我想去北门", io.agent, "u-1", reply_context={"client_supports_voice": True},
+        ):
+            pass
+    delivery.discard_prepared_voice_output.assert_awaited_once_with(prepared)
+    chat._save_replies.assert_not_awaited()
+    ai_mood.save_ai_mood.assert_not_awaited()

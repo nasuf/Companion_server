@@ -1,4 +1,4 @@
-"""Realtime call memory: rolling instructions block and end-of-call extraction."""
+"""Realtime call memory: rolling instructions block and transcript extraction."""
 from __future__ import annotations
 
 import asyncio
@@ -125,9 +125,16 @@ async def _settle(bridge: VoiceBridge) -> None:
                 pass
 
 
-async def _reply_done(bridge: VoiceBridge, text: str = "", status: str = "completed") -> None:
+async def _reply_done(
+    bridge: VoiceBridge, text: str = "", status: str = "completed", *, simulate_playback: bool = True,
+) -> None:
     output = [{"type": "message", "content": [{"type": "audio", "transcript": text}]}] if text else []
-    await bridge.feed_provider_event({"type": "response.created"})
+    if simulate_playback:
+        await bridge.feed_provider_event({"type": "response.created"})
+        if text:
+            await bridge.feed_provider_event({"type": "response.audio.delta", "delta": "AAE="})
+            await bridge.feed_provider_event({"type": "response.audio.done"})
+            bridge._playback_until = 0  # simulate a drained player without a wall-clock wait
     await bridge.feed_provider_event({"type": "response.done", "response": {"status": status, "output": output}})
 
 
@@ -236,12 +243,10 @@ async def test_bridge_records_stored_message_ids_in_order():
         send_provider=AsyncMock(), send_client=AsyncMock(), retrieve_memories=retrieve,
         save_user_line=save, save_assistant_line=save,
     )
-    done = {"type": "response.done", "response": {"status": "completed", "output": [
-        {"type": "message", "content": [{"type": "audio", "transcript": "嗯嗯"}]}]}}
     await _user_says(bridge, "你好")
-    await bridge.feed_provider_event(done)
+    await _reply_done(bridge, "嗯嗯")
     await _user_says(bridge, "在吗")
-    await bridge.feed_provider_event(done)
+    await _reply_done(bridge, "嗯嗯")
     assert bridge.message_ids == ["u1", "a1", "u2"]
 
 
@@ -253,9 +258,17 @@ async def test_endpoint_retrieval_borrows_the_topic_for_short_follow_ups(monkeyp
     from app.api.realtime import voice as endpoint
     from app.services.chat import memory_usage
     from app.services.memory.retrieval import hybrid
+    from app.services.memory.retrieval import live_check
+
+    async def live_query(sql, ids, user_id, workspace_id):
+        assert (user_id, workspace_id) == ("u1", "w1")
+        return [{"id": i} for i in ids if i != "deleted"]
+
+    monkeypatch.setattr(live_check, "db", SimpleNamespace(query_raw=live_query))
 
     hybrid_retrieve = AsyncMock(return_value={
-        "memories": [{"source": "user", "id": "m1", "text": "用户的猫叫团子"}],
+        "memories": [{"source": "user", "id": "m1", "text": "用户的猫叫团子"},
+                     {"source": "user", "id": "deleted", "text": "已遗忘的旧名"}],
         "candidate_ids": ["m1", "m2"],
     })
     usage = []
@@ -266,12 +279,17 @@ async def test_endpoint_retrieval_borrows_the_topic_for_short_follow_ups(monkeyp
         conversation_id="c1", user_id="u1", workspace_id="w1", model="m", instructions="BASE",
     )
 
-    entries = await bridge._retrieve_memories("那后来呢", "你家团子前两天是不是不太舒服")
+    result = await bridge._retrieve_memories("那后来呢", "你家团子前两天是不是不太舒服")
+    entries = result.entries
     assert entries == [{"id": "m1", "raw": "用户的猫叫团子", "line": "关于用户：用户的猫叫团子"}]
     kwargs = hybrid_retrieve.await_args.kwargs
     assert hybrid_retrieve.await_args.args[:2] == ("那后来呢", "u1")
     assert kwargs["enhanced_query"] == "你家团子前两天是不是不太舒服 那后来呢"
-    assert usage == [{"event_id": None, "user_id": "u1", "workspace_id": "w1",
+    assert usage == []  # ASR speculation is not a contribution.
+    assert result.candidate_ids == ["m1", "m2"]
+    bridge._save_user_line = AsyncMock(return_value="persisted-user-turn")
+    await _user_says(bridge, "那后来呢")
+    assert usage == [{"event_id": "persisted-user-turn", "user_id": "u1", "workspace_id": "w1",
                       "selected_ids": ["m1"], "candidate_ids": ["m1", "m2"]}]
 
     await bridge._retrieve_memories("我这周末想去爬山，你觉得天气会好吗", "嗯")
@@ -282,9 +300,9 @@ async def test_endpoint_retrieval_borrows_the_topic_for_short_follow_ups(monkeyp
 
     monkeypatch.setattr(memory_usage, "submit_memory_usage", boom)
     hybrid_retrieve.return_value = "unexpected"
-    assert await bridge._retrieve_memories("那个呢", None) == []
+    assert (await bridge._retrieve_memories("那个呢", None)).entries == []
     hybrid_retrieve.return_value = {"memories": [{"source": "ai", "id": "a1", "text": "我在杭州"}]}
-    assert await bridge._retrieve_memories("你在哪", None) == [
+    assert (await bridge._retrieve_memories("你在哪", None)).entries == [
         {"id": "a1", "raw": "我在杭州", "line": "关于你自己：我在杭州"}]
 
 
@@ -337,7 +355,7 @@ async def test_call_rows_are_extracted_in_batches(pipeline, caplog):
     assert pipeline.calls == [ids[:60], ids[60:120], ids[120:]]
     assert pipeline.sessions == [{"scope": "post_process", "conversation_id": "c1",
                                   "agent_id": "a1", "user_id": "u1"}]
-    assert "end-of-call extraction completed conv=c1 rounds=3 memories=6" in caplog.text
+    assert "transcript extraction completed conv=c1 rounds=3 memories=6" in caplog.text
 
 
 async def test_backlog_beyond_the_call_keeps_running_until_drained(pipeline):
@@ -353,7 +371,7 @@ async def test_failure_stops_and_is_reported(pipeline, caplog):
     ])
     await _extract([f"m{i}" for i in range(90)])
     assert len(pipeline.calls) == 1
-    assert "end-of-call extraction ai:lock_unavailable" in caplog.text
+    assert "transcript extraction ai:lock_unavailable" in caplog.text
 
 
 async def test_round_limit_bounds_a_runaway_backlog(pipeline, caplog):
@@ -362,7 +380,7 @@ async def test_round_limit_bounds_a_runaway_backlog(pipeline, caplog):
     pipeline.results.extend([_outcomes(has_more=True)] * persist._MAX_EXTRACTION_ROUNDS)
     await _extract(["m1"])
     assert len(pipeline.calls) == persist._MAX_EXTRACTION_ROUNDS
-    assert "end-of-call extraction round_limit" in caplog.text
+    assert "transcript extraction round_limit" in caplog.text
 
 
 async def test_pipeline_exception_is_logged(pipeline, monkeypatch, caplog):
@@ -370,28 +388,7 @@ async def test_pipeline_exception_is_logged(pipeline, monkeypatch, caplog):
 
     monkeypatch.setattr(post_process, "_bg_memory_pipeline", AsyncMock(side_effect=RuntimeError("x")))
     await _extract(["m1"])
-    assert "end-of-call extraction error:RuntimeError" in caplog.text
-
-
-def test_schedule_passes_unique_ids_and_skips_empty_calls(monkeypatch):
-    from app.services.realtime_voice import persist
-
-    scheduled = []
-
-    def fire(coro):
-        scheduled.append(coro.cr_frame.f_locals)
-        coro.close()
-
-    monkeypatch.setattr(persist, "fire_background", fire)
-    persist.schedule_end_of_call_extraction(
-        user_id="u1", workspace_id="w1", conversation_id="c1", agent_id="a1", message_ids=[],
-    )
-    assert scheduled == []
-    persist.schedule_end_of_call_extraction(
-        user_id="u1", workspace_id="w1", conversation_id="c1", agent_id="a1",
-        message_ids=["m1", "m2", "m1"],
-    )
-    assert scheduled[0]["message_ids"] == ["m1", "m2"]
+    assert "transcript extraction error:RuntimeError" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -435,14 +432,15 @@ async def test_history_is_acknowledged_by_count_not_client_id(caplog):
         "hist_0", "hist_1"]
 
 
-async def test_history_error_is_reported_without_failing_the_call(caplog):
-    from app.services.realtime_voice.provider import configure_session
+async def test_history_error_prevents_an_opening_based_on_stale_history(caplog):
+    from app.services.realtime_voice.provider import RealtimeSetupError, configure_session
 
     sock = _Provider([{"type": "error", "error": {"message": "bad item"}}])
-    await configure_session(
-        sock, instructions="hi", voice="v", history=[{"role": "user", "text": "你好"}],
-    )
-    assert "history seed returned an error: bad item" in caplog.text
+    with pytest.raises(RealtimeSetupError, match="history not acknowledged"):
+        await configure_session(
+            sock, instructions="hi", voice="v", history=[{"role": "user", "text": "你好"}],
+        )
+    assert "history seed returned an error" in caplog.text and "bad item" not in caplog.text
     assert "history seed incomplete, remaining=1" in caplog.text
 
 
@@ -536,8 +534,7 @@ async def test_greeting_cue_is_deleted_after_the_greeting_and_never_stored():
     await bridge.feed_provider_event({"type": "conversation.item.created", "item": {
         "id": "srv-hist", "role": "user", "content": [{"type": "audio", "transcript": "你好"}]}})
     assert bridge._greet_cue_id == "srv-cue"
-    await bridge.feed_provider_event({"type": "response.done", "response": {"status": "completed", "output": [
-        {"type": "message", "content": [{"type": "audio", "transcript": "喂，怎么突然给我打电话呀？"}]}]}})
+    await _reply_done(bridge, "喂，怎么突然给我打电话呀？")
     assert provider[-1] == {"event_id": provider[-1]["event_id"], "type": "conversation.item.delete",
                             "item_id": "srv-cue"}
     assert bridge.message_ids == ["msg"]
@@ -797,8 +794,7 @@ _REPEAT = "行吧，那我就当是受宠若惊了。不过你这奖励也太含
 
 
 async def _say(bridge, text):
-    await bridge.feed_provider_event({"type": "response.done", "response": {"status": "completed", "output": [
-        {"type": "message", "content": [{"type": "audio", "transcript": text}]}]}})
+    await _reply_done(bridge, text)
 
 
 async def _next_note(bridge, provider) -> str:

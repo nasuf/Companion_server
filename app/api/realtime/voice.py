@@ -29,15 +29,15 @@ from app.config import settings
 from app.db import db
 from app.redis_client import is_redis_healthy
 from app.services.interaction.boundary import get_patience, get_patience_zone
-from app.services.realtime_voice.bridge import VoiceBridge
+from app.services.realtime_voice.bridge import MemoryResult, VoiceBridge
 from app.services.realtime_voice.context import load_call_context
 from app.services.realtime_voice.feature_gate import is_voice_call_enabled
-from app.services.realtime_voice.instructions import clock_line, memory_lines, turn_voice_hint
+from app.services.realtime_voice.instructions import clock_line, is_small_talk, memory_lines, spoken_key, turn_voice_hint
 from app.services.realtime_voice.lock import acquire_call, refresh_call, release_call
 from app.services.realtime_voice.persist import (
+    CallMemoryBuffer,
     save_assistant_transcript,
     save_user_transcript,
-    schedule_end_of_call_extraction,
     schedule_user_present,
 )
 from app.services.realtime_voice.protocol import SAMPLE_RATE
@@ -49,8 +49,9 @@ from app.services.realtime_voice.provider import (
     connect_realtime,
     realtime_url,
 )
-from app.services.runtime_config import get_effective_realtime_model
-from app.services.speech_output.voices import ensure_agent_voice
+from app.services.speech_output.client import SpeechSynthesisError
+from app.services.speech_output.style import build_call_delivery_hint
+from app.services.speech_output.voices import get_agent_tts_settings, resolve_agent_tts_model
 from app.services.runtime.ws_auth import (
     CHAT_PROTOCOL,
     SocketPrincipal,
@@ -173,27 +174,42 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         return
 
     bridge: VoiceBridge | None = None
+    memory = CallMemoryBuffer(
+        user_id=conv.userId, workspace_id=getattr(conv, "workspaceId", None),
+        conversation_id=conversation_id, agent_id=str(conv.agent.id),
+    )
     model = ""
     try:
         logger.info(
             "[realtime-voice] call starting conv=%s user=%s agent=%s platform=%s",
             conversation_id[:8], conv.userId[:8], str(conv.agent.id)[:8], platform,
         )
+        # Pin the same model, speaker and expression settings as a voice
+        # message, once for the entire call, including tool continuations.
+        try:
+            model = await resolve_agent_tts_model()
+            profile = await get_agent_tts_settings(str(conv.agent.id))
+            voice_hint = build_call_delivery_hint(
+                instruction=profile.instruction, rate=profile.rate,
+                enabled=profile.auto_emotion, scale=profile.emotion_scale,
+            )
+        except LookupError:
+            await _fail(websocket, "not_configured", "音色库没有可用音色")
+            return
+        except (SpeechSynthesisError, ValueError):
+            logger.warning("[realtime-voice] incompatible model or voice settings")
+            await _fail(websocket, "not_configured", "实时语音模型或音色配置不可用")
+            return
+        voice = profile.voice_id
         persona, instructions, history, greet_cue = await load_call_context(
             agent=conv.agent,
             user_id=conv.userId,
             workspace_id=getattr(conv, "workspaceId", None),
             conversation_id=conversation_id,
+            voice_hint=voice_hint,
+            auto_emotion=profile.auto_emotion and profile.emotion_scale > 0,
         )
-        # The agent's library voice, the same one its voice messages use.
-        try:
-            voice = await ensure_agent_voice(conv.agent)
-        except Exception:
-            logger.warning("[realtime-voice] agent voice lookup failed", exc_info=True)
-            await _fail(websocket, "not_configured", "音色库没有可用音色")
-            return
-        model = (await get_effective_realtime_model()) or settings.dashscope_realtime_model
-        logger.info("[realtime-voice] using voice=%s model=%s", voice, model)
+        logger.info("[realtime-voice] using agent voice model=%s", model)
 
         async with connect_realtime(realtime_url(model), settings.dashscope_api_key.strip()) as raw:
             sock = RealtimeSocket(raw)
@@ -211,6 +227,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 return
             from app.services.realtime_voice.call_stats import CallStats
             bridge = _bridge(
+                memory=memory,
                 sock=sock,
                 websocket=websocket,
                 conversation_id=conversation_id,
@@ -219,6 +236,9 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 model=model,
                 instructions=instructions,
                 greet_cue=greet_cue,
+                voice_hint=voice_hint,
+                output_volume=profile.volume,
+                initial_topic=_recent_topic(history),
                 earlier_replies=[t["text"] for t in history if t["role"] == "assistant"],
                 stats=CallStats(
                     platform=platform, model=model,
@@ -251,42 +271,36 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         logger.warning("[realtime-voice] call failed", exc_info=True)
         await _fail(websocket, "provider_unavailable", "实时语音中断了")
     finally:
-        if bridge is not None:
-            n_pairs = len(bridge.transcript_pairs)
-            logger.info(
-                "[realtime-voice] call ended conv=%s transcript_pairs=%d mic %s",
-                conversation_id[:8], n_pairs, bridge.mic_summary,
-            )
-            await bridge.aclose()
-            await _record_call_usage(
-                bridge.usage,
-                model=model,
-                conversation_id=conversation_id,
-                agent_id=str(conv.agent.id),
-                user_id=conv.userId,
-            )
-            from app.services.realtime_voice.call_stats import persist as persist_call_stats
-            await persist_call_stats(
-                bridge.stats, bridge.stats_summary,
-                user_id=conv.userId, workspace_id=getattr(conv, "workspaceId", None),
-                conversation_id=conversation_id, agent_id=str(conv.agent.id),
-            )
-            # End-of-call: trigger memory extraction via standard pipeline
-            try:
-                schedule_end_of_call_extraction(
-                    user_id=conv.userId,
-                    workspace_id=getattr(conv, "workspaceId", None),
+        try:
+            if bridge is not None:
+                n_pairs = len(bridge.transcript_pairs)
+                logger.info(
+                    "[realtime-voice] call ended conv=%s transcript_pairs=%d mic %s",
+                    conversation_id[:8], n_pairs, bridge.mic_summary,
+                )
+                await bridge.aclose()
+                await _record_call_usage(
+                    bridge.usage,
+                    model=model,
                     conversation_id=conversation_id,
                     agent_id=str(conv.agent.id),
-                    message_ids=bridge.message_ids,
+                    user_id=conv.userId,
                 )
-                logger.info("[realtime-voice] end-of-call extraction scheduled conv=%s", conversation_id[:8])
+                from app.services.realtime_voice.call_stats import persist as persist_call_stats
+                await persist_call_stats(
+                    bridge.stats, bridge.stats_summary,
+                    user_id=conv.userId, workspace_id=getattr(conv, "workspaceId", None),
+                    conversation_id=conversation_id, agent_id=str(conv.agent.id),
+                )
+        finally:
+            try:
+                memory.finish()
             except Exception:
-                logger.warning("[realtime-voice] end-of-call extraction scheduling failed")
-        try:
-            await release_call(conversation_id, token)
-        except Exception:
-            logger.warning("[realtime-voice] call lock release failed")
+                logger.warning("[realtime-voice] memory flush scheduling failed", exc_info=True)
+            try:
+                await release_call(conversation_id, token)
+            except Exception:
+                logger.warning("[realtime-voice] call lock release failed")
 
 
 async def _record_call_usage(
@@ -351,6 +365,19 @@ _SHORT_FOLLOW_UP_CHARS = 8
 _FOLLOW_UP_CONTEXT_CHARS = 60
 
 
+def _recent_topic(history: list[dict[str, str]]) -> str:
+    """Take the latest exchange, not an earlier session recap or call greeting."""
+    lines = []
+    for item in reversed(history):
+        text = item.get("text", "").strip()
+        if item.get("role") not in {"user", "assistant"} or not spoken_key(text) or is_small_talk(text):
+            continue
+        lines.append(text[-(_FOLLOW_UP_CONTEXT_CHARS // 2):])
+        if len(lines) == 2 or item["role"] == "user":
+            break
+    return " ".join(reversed(lines))
+
+
 def _bridge(
     *,
     sock,
@@ -361,6 +388,10 @@ def _bridge(
     model,
     instructions: str | None = None,
     greet_cue: str | None = None,
+    voice_hint: str = "",
+    output_volume: int = 50,
+    initial_topic: str = "",
+    memory: CallMemoryBuffer | None = None,
     earlier_replies: list[str] | None = None,
     stats=None,
 ) -> VoiceBridge:
@@ -368,15 +399,19 @@ def _bridge(
 
     stats = stats or CallStats()
 
-    async def retrieve(text: str, previous: str | None) -> list[dict[str, str]]:
-        from app.services.chat.memory_usage import submit_memory_usage
+    async def retrieve(text: str, previous: str | None) -> MemoryResult:
         from app.services.memory.retrieval.hybrid import hybrid_retrieve
+        from app.services.memory.retrieval.live_check import keep_live_memories
 
         # Short follow-ups ("那后来呢") name nothing; borrow the topic from
         # the agent's last line for the embedding, keep the user's words for
         # time parsing.
         enhanced = None
-        if previous and len(text) <= _SHORT_FOLLOW_UP_CHARS:
+        key = spoken_key(text)
+        if (previous and len(key) <= _SHORT_FOLLOW_UP_CHARS and key.startswith((
+            "那", "这", "他", "她", "它", "然后", "后来", "刚才", "刚刚", "接着", "继续",
+            "怎么", "为什么", "哪个", "你觉得", "你说呢", "说到哪", "还有呢", "再说说",
+        ))):
             enhanced = f"{previous[-_FOLLOW_UP_CONTEXT_CHARS:]} {text}"
         found = await hybrid_retrieve(
             text,
@@ -386,34 +421,36 @@ def _bridge(
             enhanced_query=enhanced,
         )
         memories = found.get("memories") if isinstance(found, dict) else None
-        entries = memory_lines(memories if isinstance(memories, list) else [])
-        selected_ids = [entry["id"] for entry in entries if entry["id"]]
+        live = await keep_live_memories(
+            memories if isinstance(memories, list) else [], user_id=user_id, workspace_id=workspace_id,
+        )
+        entries = memory_lines(live)
         candidates = list(found.get("candidate_ids") or []) if isinstance(found, dict) else []
         stats.retrieval_result(candidates=len(candidates), selected=len(entries))
-        if selected_ids or candidates:
-            try:
-                submit_memory_usage(
-                    event_id=None,
-                    user_id=user_id,
-                    workspace_id=workspace_id,
-                    selected_ids=selected_ids,
-                    candidate_ids=candidates,
-                )
-            except Exception:
-                logger.debug("[realtime-voice] memory usage not recorded")
-        return entries
+        return MemoryResult(entries, candidates)
+
+    def record_usage(event_id: str, selected_ids: list[str], candidate_ids: list[str]) -> None:
+        from app.services.chat.memory_usage import submit_memory_usage
+
+        submit_memory_usage(
+            event_id=event_id, user_id=user_id, workspace_id=workspace_id,
+            selected_ids=selected_ids, candidate_ids=candidate_ids,
+        )
 
     async def save_user(text: str) -> str | None:
-        return await save_user_transcript(
+        message_id = await save_user_transcript(
             conversation_id=conversation_id,
             user_id=user_id,
             workspace_id=workspace_id,
             model=model,
             text=text,
         )
+        if memory is not None:
+            memory.record(message_id, user=True)
+        return message_id
 
     async def save_assistant(text: str, user_message_id: str | None, interrupted: bool) -> str | None:
-        return await save_assistant_transcript(
+        message_id = await save_assistant_transcript(
             conversation_id=conversation_id,
             user_id=user_id,
             workspace_id=workspace_id,
@@ -422,11 +459,15 @@ def _bridge(
             user_message_id=user_message_id,
             interrupted=interrupted,
         )
+        if memory is not None and not interrupted:
+            memory.record(message_id, user=False)
+        return message_id
 
     return VoiceBridge(
         send_provider=sock.send_event,
         send_client=websocket.send_json,
         retrieve_memories=retrieve,
+        record_usage=record_usage,
         save_user_line=save_user,
         save_assistant_line=save_assistant,
         retrieval_timeout_s=settings.dashscope_realtime_retrieval_timeout_s,
@@ -435,7 +476,9 @@ def _bridge(
         greet_cue=greet_cue,
         earlier_replies=earlier_replies,
         clock_line=clock_line,
-        voice_hint=turn_voice_hint,
+        voice_hint=(lambda: voice_hint) if voice_hint else turn_voice_hint,
+        output_volume=output_volume,
+        initial_topic=initial_topic,
         stats=stats,
     )
 
@@ -507,11 +550,13 @@ async def _run_pumps(
         _MAX_CALL_SECONDS,
     )
 
+    stalled = asyncio.create_task(bridge.provider_stalled.wait())
     tasks = {
         asyncio.create_task(pump_client()),
         asyncio.create_task(pump_provider()),
         asyncio.create_task(refresh()),
         asyncio.create_task(idle_watchdog()),
+        stalled,
     }
     authorization = asyncio.create_task(watch_desktop(desktop)) if desktop else None
     if authorization:
@@ -525,6 +570,11 @@ async def _run_pumps(
         await asyncio.gather(*tasks, return_exceptions=True)
     if authorization in done:
         await _send(websocket, {"type": "error", "code": "desktop_authorization_ended"})
+    elif stalled in done:
+        await _send(websocket, {
+            "type": "error", "code": "voice_stream_stalled",
+            "message": "语音连接中断了，请重新拨打",
+        })
     elif not done:
         await _send(websocket, {"type": "session.expiring"})
     for task in done:

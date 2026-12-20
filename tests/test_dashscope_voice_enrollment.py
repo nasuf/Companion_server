@@ -75,6 +75,10 @@ async def test_clone_requires_a_key():
      "voice enrollment InvalidParameter: bad audio"),
     (lambda r: httpx.Response(500, content=b"<html>"), "voice enrollment http_500: request failed"),
     (lambda r: httpx.Response(200, json={"output": {}}), "did not return a voice"),
+    (created(voice="  "), "did not return a voice"),
+    (created(voice=["invalid"]), "did not return a voice"),
+    (lambda r: httpx.Response(200, json={"output": {"voice": "clone", "target_model": "other"}}),
+     "incompatible model"),
     (lambda r: httpx.Response(200, content=b"not json"), "returned invalid JSON"),
     (lambda r: httpx.Response(200, json=["voice"]), "returned invalid payload"),
 ])

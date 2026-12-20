@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 
 from app.config import settings
 from app.services.realtime_voice.protocol import history_item_event, session_update_event
+from app.services.speech_output.audio_contract import validate_output_session
 
 logger = logging.getLogger(__name__)
 
@@ -100,9 +101,8 @@ async def configure_session(
 ) -> None:
     """Wait for session.created, send config, seed conversation history.
 
-    DashScope accepts any voice id here and rejects an unknown one only when
-    the first reply is generated, closing the socket; callers resolve the
-    voice beforehand (voices.realtime_voice_available).
+    Some rejected voices fail only on the first reply. Also check explicit
+    mismatches in the acknowledgement before sending any conversation history.
     """
     await _wait_until(sock, "session.created", 8)
     await sock.send_event(session_update_event(
@@ -113,7 +113,11 @@ async def configure_session(
         temperature=temperature,
         enable_memory_tool=enable_memory_tool,
     ))
-    await _wait_until(sock, "session.updated", 8)
+    ack = await _wait_until(sock, "session.updated", 8)
+    try:
+        validate_output_session(ack.get("session") or {}, voice)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise RealtimeSetupError("provider did not confirm the requested voice or PCM format") from exc
     if not history:
         return
     for index, turn in enumerate(history):
@@ -124,6 +128,7 @@ async def configure_session(
         ))
     # The provider assigns its own item ids, so count acknowledgements.
     remaining = len(history)
+    confirmed_ids: set[str] = set()
     deadline = time.monotonic() + 3
     while remaining and time.monotonic() < deadline:
         try:
@@ -133,20 +138,28 @@ async def configure_session(
         except TimeoutError:
             break
         if event.get("type") == "error":
-            logger.warning("[realtime-voice] history seed returned an error: %s", error_message(event))
+            logger.warning("[realtime-voice] history seed returned an error")
             break
         item = event.get("item")
         if (
             event.get("type") == "conversation.item.created"
             and isinstance(item, dict)
-            and item.get("role") in {"user", "assistant", "system"}
+            and item.get("role") == history[len(history) - remaining]["role"]
         ):
+            item_id = item.get("id")
+            if isinstance(item_id, str):
+                if item_id in confirmed_ids:
+                    continue
+                confirmed_ids.add(item_id)
             remaining -= 1
     if remaining:
         logger.warning("[realtime-voice] history seed incomplete, remaining=%s", remaining)
+        # Partial history can contain the original appointment but omit the
+        # correction. Never start a call in that state.
+        raise RealtimeSetupError("conversation history not acknowledged")
 
 
-async def _wait_until(sock: RealtimeSocket, event_type: str, timeout_s: float) -> None:
+async def _wait_until(sock: RealtimeSocket, event_type: str, timeout_s: float) -> dict:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         remaining = deadline - time.monotonic()
@@ -155,7 +168,7 @@ async def _wait_until(sock: RealtimeSocket, event_type: str, timeout_s: float) -
         except TimeoutError as exc:
             raise RealtimeSetupError(f"timed out waiting for {event_type}") from exc
         if event.get("type") == event_type:
-            return
+            return event
         if event.get("type") == "error":
             raise RealtimeSetupError(error_message(event))
     raise RealtimeSetupError(f"timed out waiting for {event_type}")

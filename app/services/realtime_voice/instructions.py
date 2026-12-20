@@ -22,13 +22,18 @@ _FEMALE = {"female", "f", "女", "女生", "女性"}
 
 _SPOKEN_RULES = """你正在和用户实时语音通话。
 - 用口语说话，像打电话，每次只说一两句。不要清单、标题、Markdown 或表情符号。
-- 说话方式（声音）：平时语速放松、音量适中，像日常打电话；情绪跟着内容自然起伏，但幅度不超过平常聊天，不夸张。
+- 说话方式（声音）：{voice_hint}
+- 先听对方此刻在说什么，按你自己的反应接话。先前的心情可以自然淡去，不要模仿对方的声线或把情绪说成旁白。
 - 你就是上面这个人。不要说自己是模型、助手、程序或语音服务。
 - 姓名、年龄、职业、城市，以及下面写明的记忆，都是事实。没有写到的具体事实不要编；想不起来就说不记得。
 - 用户的记忆是用户的经历，你的记忆是你自己的经历。不要把两边的城市、职业或身份说反。
+- 文字、语音消息和电话是同一段对话。以对方最新的明确说法为准，尤其是改口、否定和改期。你的猜测和建议不算对方确认的事实。听不准关键细节时只确认那一点。
+- 接起时顺着最近没聊完的事说一句。对方已经说完、换了话题或只想让你听，就跟着对方走。不要复盘聊天记录、追问已经答过的问题，也别把问候当成新话题。
 - 每次回答前，系统消息【此刻相关的记忆】里会放上和刚才聊的内容有关的记忆。相关就自然带出来，用你自己的话说，不要照读，也不要提到“记忆”这两个字。
 - 用户明确问起以前的事，而上面都没有写到时，再调用 recall_memory 工具；日常寒暄、接话、情绪回应不需要调用。
 - 被用户指出说错了，轻松认一句就接着聊，不要连声道歉、不要自责，也不要解释自己的声音或语气。""".strip()
+
+_DEFAULT_VOICE_HINT = "平时语速放松、音量适中，像日常打电话；情绪跟着内容自然起伏，但幅度不超过平常聊天，不夸张。"
 
 
 @dataclass(frozen=True)
@@ -48,7 +53,7 @@ class PersonaFacts:
 
 @dataclass(frozen=True)
 class DynamicContext:
-    """Dynamic context computed at call start and periodically refreshed."""
+    """Relationship and mood at pickup. The clock is also refreshed per turn."""
     time_context: str = ""
     intimacy_stage: str = ""
     ai_mood_text: str = ""
@@ -81,6 +86,8 @@ def build_instructions(
     *,
     has_history: bool,
     dynamic: DynamicContext | None = None,
+    voice_hint: str = "",
+    auto_emotion: bool = True,
     last_contact: str = "",
     activity_history: list[str] | None = None,
     budget: int = INSTRUCTION_BUDGET,
@@ -95,12 +102,13 @@ def build_instructions(
         opening = f"{opening}\n{last_contact}"
     user_keep, user_extra = _split_memories(user_memories)
     ai_keep, ai_extra = _split_memories(ai_memories)
-    dynamic_block = _dynamic_block(dynamic) if dynamic else ""
+    spoken_rules = _SPOKEN_RULES.format(voice_hint=voice_hint or _DEFAULT_VOICE_HINT)
+    dynamic_block = _dynamic_block(dynamic, auto_emotion=auto_emotion) if dynamic else ""
     if activity_history:
         # 推荐记录不进记忆 (VOICE01.10), 随动态段放在最后; 超预算时先删记忆, 不删这份记录
         dynamic_block = "\n\n".join(b for b in (dynamic_block, _activity_block(activity_history)) if b)
     while True:
-        text = _assemble(head, opening, user_keep, user_extra, ai_keep, ai_extra, dynamic_block)
+        text = _assemble(head, spoken_rules, opening, user_keep, user_extra, ai_keep, ai_extra, dynamic_block)
         if len(text) <= budget:
             return text
         if user_extra or ai_extra:
@@ -208,7 +216,15 @@ def history_turns(messages: list[dict], *, limit: int = 8, char_limit: int = 300
             turns[-1]["text"] = f"{turns[-1]['text']} {text}"
         else:
             turns.append({"role": role, "text": text})
-    return [{"role": t["role"], "text": _clip(t["text"], char_limit)} for t in turns[-limit:]]
+    # A correction or the actual question often comes *after* several bubbles.
+    # Keep the opening referent and give most space to the newest words.
+    def clip_turn(text: str) -> str:
+        if len(text) <= char_limit or char_limit < 12:
+            return _clip(text, char_limit)
+        start = char_limit // 3
+        return text[:start] + "…" + text[-(char_limit - start - 1):]
+
+    return [{"role": t["role"], "text": clip_turn(t["text"])} for t in turns[-limit:]]
 
 
 # Short acknowledgements ("对呀", "嗯？") legitimately recur.
@@ -308,10 +324,29 @@ def last_contact_line(gap_seconds: float | None, *, was_call: bool) -> str:
     return f"你们上一次说话是 {format_gap_text(gap_seconds)}前（{place}），不是刚才。"
 
 
-def greeting_cue(gap_seconds: float | None, *, was_call: bool) -> str:
+def greeting_cue(
+    gap_seconds: float | None, *, was_call: bool, last_role: str | None = None,
+    has_topic: bool = False,
+) -> str:
     """The one-off user cue that makes the agent open the call."""
     if gap_seconds is None:
         return "（用户给你打来电话，你接起来先开口，简短自然地打个招呼。）"
+    if has_topic and gap_seconds < _EARLIER_S:
+        if gap_seconds < _JUST_NOW_S:
+            transition = "用户刚挂断又马上打回来了" if was_call else "你们刚才还在文字聊天，现在电话接通了"
+        else:
+            transition = f"用户隔了 {format_gap_text(gap_seconds)}又给你打来电话"
+        action = (
+            "上条是对方说的，直接接那句话，问了就简短回答，有改口按最新说法"
+            if last_role == "user" else
+            "上条是你说的。提到对方上一条消息中的具体人或事，回应那件事带来的感受，别重复刚问过的问题"
+        )
+        return (
+            f"（{transition}。{action}。电话接通的第一句话，直接说到对方刚提的那件事，"
+            "自然带上其中一个具体细节，别只是说在听或慢慢说。"
+            "对方有顾虑时先接住顾虑，别急着劝或替别人下结论。"
+            "简短一句就停，留给对方说。已经告别或明确不想聊那件事就不再提。）"
+        )
     if gap_seconds < _JUST_NOW_S:
         if was_call:
             return "（用户刚挂断又马上打回来了。你接起来先开口，顺着刚才的话头说一句，别重复你刚说过的话，也别像很久没联系。）"
@@ -337,6 +372,7 @@ def format_gap_text(seconds: float) -> str:
 
 def _assemble(
     head: str,
+    spoken_rules: str,
     opening: str,
     user_keep: list[str],
     user_extra: list[str],
@@ -344,7 +380,7 @@ def _assemble(
     ai_extra: list[str],
     dynamic_block: str,
 ) -> str:
-    parts = [head, _SPOKEN_RULES, opening]
+    parts = [head, spoken_rules, opening]
     user_block = _memory_block("你记得的关于用户的事实", user_keep + user_extra)
     ai_block = _memory_block("你记得的关于你自己的事实", ai_keep + ai_extra)
     if user_block:
@@ -365,7 +401,7 @@ def _activity_block(lines: list[str]) -> str:
     )
 
 
-def _dynamic_block(ctx: DynamicContext | None) -> str:
+def _dynamic_block(ctx: DynamicContext | None, *, auto_emotion: bool = True) -> str:
     """Build the dynamic context section injected into instructions."""
     if not ctx:
         return ""
@@ -374,12 +410,12 @@ def _dynamic_block(ctx: DynamicContext | None) -> str:
         lines.append(ctx.time_context)
     if ctx.intimacy_stage:
         lines.append(f"你们的关系阶段：{ctx.intimacy_stage}")
-    if ctx.ai_mood_text:
-        lines.append(f"你现在的心情：{ctx.ai_mood_text}")
+    if ctx.ai_mood_text and auto_emotion:
+        lines.append(f"接起电话时的心情：{ctx.ai_mood_text}")
     if ctx.patience_zone and ctx.patience_zone != "normal":
         zone_desc = {
-            "medium": "你对用户有些不满，语气稍冷淡",
-            "low": "你非常不开心，语气明显不耐烦",
+            "medium": "你对用户有些不满，回复可以简短些",
+            "low": "你不太有耐心，简短表达自己的边界",
             "blocked": "你很生气，正在冷战",
         }
         desc = zone_desc.get(ctx.patience_zone, "")

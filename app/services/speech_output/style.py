@@ -6,29 +6,26 @@ import math
 import re
 from dataclasses import dataclass
 
-
-
-DEFAULT_STYLE_INSTRUCTION = (
-    "像随手发的微信语音，吐字松弛，自然连读，语气词轻读，"
-    "停顿短，少重音，句尾轻收，保持原文。"
-)
+_CASUAL_DELIVERY = "吐字松弛，自然连读，语气词轻读，停顿短，少重音，句尾轻收。"
+DEFAULT_STYLE_INSTRUCTION = f"像随手发的微信语音，{_CASUAL_DELIVERY}保持原文。"
+VOICE_ANCHOR = "保持本人平时的声线、音区和口音，像跟熟人说话。"
 # Admin-facing budget (a Han character weighs 2), with room left for the
 # per-sentence mood clause.
 MAX_INSTRUCTION_BILLABLE_CHARACTERS = 100
 logger = logging.getLogger(__name__)
 
 _EMOTION_STYLES = {
-    "高兴": "开心轻快",
-    "悲伤": "低落难过",
-    "愤怒": "生气严肃",
-    "惊讶": "意外惊讶",
-    "恐惧": "害怕不安",
-    "厌恶": "反感不悦",
-    "焦虑": "担忧犹豫",
-    "失望": "失落遗憾",
-    "欣慰": "温暖放松",
-    "感激": "真诚感谢",
-    "戏谑": "轻松俏皮",
+    "高兴": "笑意",
+    "悲伤": "低落，轻声",
+    "愤怒": "不满，克制",
+    "惊讶": "意外，轻扬",
+    "恐惧": "不安，轻声",
+    "厌恶": "反感，收住",
+    "焦虑": "担心，放柔",
+    "失望": "遗憾，轻收",
+    "欣慰": "释然",
+    "感激": "暖意",
+    "戏谑": "调侃的笑意",
 }
 # Strip control tags the model may still emit from older prompts. The reader
 # speaks every character it is given, so cues travel in the instruction.
@@ -47,6 +44,39 @@ _CUE_RE = re.compile(r"（(?:开心地|难过地|生气地|惊讶地|害怕地|�
 class SpeechPlan:
     text: str
     instruction: str
+
+
+def rate_instruction(rate: float) -> str:
+    """Omni accepts a pace hint, not an exact playback multiplier."""
+    if rate < 0.85:
+        return "语速偏慢。"
+    if rate < 0.97:
+        return "语速稍慢。"
+    if rate > 1.15:
+        return "语速偏快。"
+    if rate > 1.03:
+        return "语速稍快。"
+    return ""
+
+
+def build_call_delivery_hint(
+    *, instruction: str | None, rate: float, enabled: bool, scale: float,
+) -> str:
+    """Pin the speaking style for one call, leaving the actual words to Omni."""
+    custom = (instruction or "").strip()
+    if not custom or custom in (DEFAULT_STYLE_INSTRUCTION, DEFAULT_STYLE_INSTRUCTION.replace("。保持原文", "，保持原文")):
+        delivery = _CASUAL_DELIVERY
+    else:
+        delivery = resolve_style_instruction(custom)
+    if not enabled or not emotion_score(50, scale):
+        mood = "保持平常语气，情绪平稳。"
+    elif scale < 0.75:
+        mood = "情绪只流露一点。"
+    elif scale <= 1.25:
+        mood = "随话意轻微起伏，开心带点笑意，安慰时放柔。"
+    else:
+        mood = "情绪可以鲜明些，仍像日常说话。"
+    return "".join((VOICE_ANCHOR, delivery, rate_instruction(rate), mood, "别越说越快，别喊，别带哭腔。"))
 
 
 def emotion_score(intensity: int | float | None, scale: float) -> int:
@@ -99,15 +129,15 @@ def build_speech_plan(
     clean_text = " ".join(
         limit_emojis(_CUE_RE.sub("", _CONTROL_RE.sub("", text or "")), max_keep=0).split()
     )
-    if not clean_text:
+    if not any(ch.isalnum() for ch in clean_text):
         raise ValueError("TTS text contains no speakable content")
     base = resolve_style_instruction(instruction)
     label = (emotion or "中性").strip()
     score = emotion_score(intensity, scale) if enabled else 0
     mood = _EMOTION_STYLES.get(label)
     if mood and score >= 25:
-        degree = "略带" if score < 50 else "带有" if score < 70 else "明显"
-        combined = f"{base}本句{degree}{mood}。"
+        degree = "略带" if score < 50 else "带点" if score < 70 else "自然流露"
+        combined = f"{base}{degree}{mood}。"
         # Preserve the whole admin instruction, never silently truncate it.
         if instruction_billable_characters(combined) <= MAX_INSTRUCTION_BILLABLE_CHARACTERS:
             base = combined
@@ -116,7 +146,8 @@ def build_speech_plan(
 
 def _weighted_length(text: str) -> int:
     return sum(
-        2 if "\u3400" <= char <= "\u9fff" or "\uf900" <= char <= "\ufaff" else 1
+        2 if "\u3400" <= char <= "\u4dbf" or "\u4e00" <= char <= "\u9fff"
+        or "\uf900" <= char <= "\ufaff" or 0x20000 <= ord(char) <= 0x323AF else 1
         for char in text
     )
 

@@ -27,6 +27,46 @@ async def chat(origins, observations, monkeypatch):
     finally:await observations.delete(*(wm._key(msg.conversationId,side) for side in ('user','ai')))
 
 
+async def test_voice_handoff_uses_pre_call_words_only_as_context(chat):
+    db, uid, wid, msg = chat
+    async def add(role, text, seconds, **metadata):
+        return await db.message.create(data={
+            "conversationId": msg.conversationId, "role": role, "content": text,
+            "createdAt": msg.createdAt + timedelta(seconds=seconds), "metadata": Json(metadata),
+        })
+
+    await add("assistant", "排练约在周六南门吗？", 1)
+    await add("assistant", "这句没有听完", 2, channel="realtime_voice", interrupted=True)
+    await add("assistant", "后台代聊", 3, human_takeover=True)
+    turn = await add("user", "改周日，东门。", 4, channel="realtime_voice")
+    await add("assistant", "下一轮的内容", 5)
+    result = await p._bg_memory_pipeline(
+        uid, [], msg.conversationId, wid, source_message_ids=[turn.id],
+    )
+    assert result[0].status == "completed" and result[0].source_count == 1
+    assert result[1].status == "no_new_messages"
+    pl.extract_memories.assert_awaited_once()
+    args = pl.extract_memories.await_args
+    assert args.args[0] == "user: 改周日，东门。"
+    assert "周六南门" in args.kwargs["context_conversation"]
+    assert all(s not in str(args) for s in ("下一轮的内容", "后台代聊", "这句没有听完"))
+    assert await wm.get_watermark(msg.conversationId, "ai") is None
+
+
+async def test_old_interrupted_voice_is_skipped_even_in_cursor_backlog(chat):
+    db, uid, wid, msg = chat
+    cut = await db.message.create(data={
+        "conversationId": msg.conversationId, "role": "assistant", "content": "我答应你下周去看展",
+        "metadata": Json({"channel": "realtime_voice", "interrupted": True}),
+        "createdAt": msg.createdAt + timedelta(seconds=1),
+    })
+    await wm.set_watermark(msg.conversationId, "ai", msg.createdAt)
+    result = await p._bg_memory_pipeline(uid, [], msg.conversationId, wid, source_message_ids=[cut.id])
+    assert result[1].status == "excluded" and result[1].progress == "advanced"
+    pl.extract_memories.assert_not_awaited()
+    assert wm.progress_time(await wm.get_watermark(msg.conversationId, "ai")) == cut.createdAt
+
+
 async def test_parent_source_reads_all_persisted_bubbles_and_ignores_invented_body(chat):
     db,uid,wid,msg=chat
     replies=[]

@@ -19,10 +19,18 @@ import re
 
 CALL_CHANNEL = "realtime_voice"
 
+# Match the whole fact. Words like “测试”, “信号” and “打电话” also appear
+# in professions, appointments and preferences unrelated to this connection.
 _CALL_MECHANICS = re.compile(
-    r"信号|听得[清到见]|听不[清到见懂]|能听[到见]|断线|老断|掉线|挂断|挂了|挂电话|要挂|打电话|通话|"
-    r"测试|想测|测一?下|声音(?:为何|怎么)?(?:这么|很|太)?(?:急促|小|大|卡)|下次再聊|先不聊|"
-    r"只是想(?:找.{0,4})?聊|纯粹聊|想找.{0,4}聊聊|不想说话|是否还在"
+    r"(?:用户|我|对方|双方)?(?:说|称|表示|确认|反馈|询问)?(?:自己)?(?:刚才|现在|这边|刚刚)*"
+    r"(?:"
+    r"(?:能|可以|已经|已|没|没有|不太|终于)?听(?:得|不)?(?:清楚|清|到|见)(?:了)?(?:对方|你的?|我的?|AI的?)?(?:的?声音|说话)?"
+    r"|(?:这次|本次|当前)?(?:通话|电话|语音|网络)?信号(?:很|不太|有点|太|特别|不)?(?:好|差|稳定|弱|断断续续|正常|不好)"
+    r"|(?:想|正在|在|要|只是|准备)?(?:测一?下|测试)(?:一下)?(?:通话|电话|语音|网络)?(?:信号|声音|麦克风|音量|通话质量|通话效果)?"
+    r"|(?:电话|通话|网络)?(?:断线|老断|掉线|中断|断开|卡了|挂断|挂了|挂电话|要挂电话|要挂|要挂断电话)"
+    r"|(?:对方|你的?|我的?|AI的?)?声音(?:为何|怎么)?(?:这么|很|太|有点)?(?:急促|小|大|卡|断断续续)"
+    r"|下次再聊|先不聊|只是想(?:找.{0,4})?聊(?:聊)?|纯粹聊(?:聊)?|想找.{0,4}聊聊|不想说话|是否还在"
+    r")(?:了|吗|呢|啊|吧)*[。！？!?]*"
 )
 _QUESTION = re.compile(r"^用户(?:询问|问|追问|想知道|好奇)")
 _AI_MOMENT = re.compile(r"^我(?:刚|这会儿|这时|现在|正在|此刻)")
@@ -33,7 +41,7 @@ def call_noise(side: str, content: str) -> str | None:
     text = (content or "").strip()
     if not text:
         return None
-    if _CALL_MECHANICS.search(text):
+    if _CALL_MECHANICS.fullmatch(text):
         return "call_mechanics"
     if side == "user" and _QUESTION.search(text):
         return "question_not_fact"

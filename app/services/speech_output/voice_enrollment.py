@@ -178,11 +178,13 @@ async def create_cloned_voice(
     body = _json_object("voice enrollment", response)
     output = body.get("output") if isinstance(body.get("output"), dict) else {}
     voice_id = output.get("voice")
-    if not voice_id:
+    if not isinstance(voice_id, str) or not voice_id.strip():
         raise SpeechSynthesisError("DashScope voice enrollment did not return a voice")
+    if output.get("target_model") not in (None, TTS_MODEL):
+        raise SpeechSynthesisError("DashScope voice enrollment returned an incompatible model")
     request_id = body.get("request_id")
     return EnrollmentResult(
-        voice_id=str(voice_id),
+        voice_id=voice_id.strip(),
         request_id=str(request_id) if request_id else None,
     )
 
