@@ -23,6 +23,7 @@ from dataclasses import dataclass
 _HEADER = (
     "【此刻相关的记忆】\n"
     "下面是和刚才聊的内容有关的记忆，按需自然带出，用你自己的话说；"
+    "这些是过去的信息。以对方刚才说的为准，不要拿旧习惯反问或纠正对方。"
     "和当前话题无关就忽略，不要照读，也不要提“记忆”两个字。"
 )
 # Raw-text prefix that marks a memory as already present in the core block.
@@ -74,6 +75,11 @@ class MemorySlot:
     @property
     def lines(self) -> list[str]:
         return [entry.line for entry in self._visible]
+
+    @property
+    def visible_keys(self) -> list[str]:
+        """Keys selected after deduplication, repeat limits and budget trimming."""
+        return [entry.key for entry in self._visible]
 
     def note(self, *, with_memories: bool = True) -> str:
         """Per-reply context: the memory block and any lines not to repeat."""

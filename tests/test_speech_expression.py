@@ -19,9 +19,9 @@ def plan(text="我听着呢。", emotion="高兴", intensity=50, **kwargs):
 def test_emotion_strength_changes_style_without_overacting():
     weak, mild, medium, strong = [plan(intensity=n) for n in (10, 30, 55, 80)]
     assert weak.instruction == style.DEFAULT_STYLE_INSTRUCTION
-    assert "略带开心轻快" in mild.instruction
-    assert "带有开心轻快" in medium.instruction
-    assert "明显开心轻快" in strong.instruction
+    assert "略带笑意" in mild.instruction
+    assert "带点笑意" in medium.instruction
+    assert "自然流露笑意" in strong.instruction
     # The reader speaks every character, so the mood is only in the instruction.
     assert weak.text == mild.text == medium.text == strong.text == "我听着呢。"
     assert all(style.instruction_billable_characters(p.instruction) <= 100 for p in (weak, mild, medium, strong))
@@ -34,7 +34,7 @@ def test_invalid_emotion_never_crashes_or_adds_controls(intensity, scale):
 
 
 def test_scale_and_switch_are_honored():
-    assert "明显开心轻快" in plan(intensity=40, scale=2).instruction
+    assert "自然流露笑意" in plan(intensity=40, scale=2).instruction
     assert plan(intensity=90, scale=0).instruction == style.DEFAULT_STYLE_INSTRUCTION
     assert plan("哈哈，太棒了！", intensity=90, enabled=False).text == "哈哈，太棒了！"
 
@@ -157,7 +157,7 @@ async def test_preview_uses_the_same_plan_and_runtime_model(monkeypatch):
     )
     speech = SimpleNamespace(audio=b"wav", mime="audio/wav", duration_milliseconds=500, billable_characters=10, cost_cny=0.01)
     synthesize = AsyncMock(return_value=speech)
-    monkeypatch.setattr(tts, "_voice_profile", AsyncMock(return_value={"voice_id": "voice"}))
+    monkeypatch.setattr(tts, "_voice_profile", AsyncMock(return_value={"voice_id": "voice", "enabled": True}))
     monkeypatch.setattr(tts, "db", SimpleNamespace(query_raw=AsyncMock(return_value=[{"user_id": "user"}])))
     monkeypatch.setattr(tts, "resolve_agent_tts_model", AsyncMock(return_value=voices.TTS_MODEL))
     monkeypatch.setattr(tts, "synthesize_speech", synthesize)

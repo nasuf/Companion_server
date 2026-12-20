@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.db import db
+from app.services.name_templates import normalize_name_gender
 from app.services.speech_output.client import TTS_PROVIDER
 
 
@@ -42,27 +43,8 @@ def _cache_voice_on_agent(agent: Any, voice_id: str) -> None:
         pass
 
 
-async def _voice_exists(voice_id: str) -> bool:
-    if not voice_id:
-        return False
-    rows = await db.query_raw(
-        """
-        SELECT 1
-        FROM tts_voice_profiles
-        WHERE provider = $1
-          AND model = $2
-          AND voice_id = $3
-        LIMIT 1
-        """,
-        TTS_PROVIDER,
-        TTS_MODEL,
-        voice_id,
-    )
-    return bool(rows)
-
-
 def _gender_key(gender: str | None) -> str:
-    return "male" if str(gender or "").lower() == "male" else "female"
+    return normalize_name_gender(gender) or "female"
 
 
 async def default_voice_for_gender(gender: str | None) -> str | None:
@@ -84,7 +66,7 @@ async def default_voice_for_gender(gender: str | None) -> str | None:
     )
     if not rows:
         return None
-    return str(rows[0].get("voice_id") or "") or None
+    return str(rows[0].get("voice_id") or "").strip() or None
 
 
 async def assign_random_voice(
@@ -95,51 +77,60 @@ async def assign_random_voice(
 ) -> str:
     """Bind the gender default voice, or a random enabled one if none is set."""
     gender_key = _gender_key(gender)
-    voice_id = await default_voice_for_gender(gender_key)
-    if not voice_id:
-        rows = await db.query_raw(
-            """
+    # Lock the chosen row through the write. A concurrent disable/delete
+    # either waits for the new binding or removes the candidate from this
+    # draw. Never silently replace an unknown non-empty identity. A missing
+    # clone must be repaired by an administrator. Only the two retired voice
+    # libraries retained by the provider migrations can be migrated lazily.
+    rows = await db.query_raw(
+        """
+        WITH candidate AS (
             SELECT voice_id
             FROM tts_voice_profiles
-            WHERE provider = $1
-              AND model = $2
-              AND gender = $3
-              AND enabled = true
-            ORDER BY random()
-            LIMIT 1
-            """,
-            TTS_PROVIDER,
-            TTS_MODEL,
-            gender_key,
+            WHERE provider = $1 AND model = $2 AND gender = $3
+              AND enabled AND btrim(voice_id) <> ''
+            ORDER BY is_default DESC, random()
+            LIMIT 1 FOR SHARE
         )
-        if not rows or not rows[0].get("voice_id"):
-            raise LookupError(f"No enabled {gender_key} voice in the library")
-        voice_id = str(rows[0]["voice_id"])
-    changed = await db.execute_raw(
-        """
-        UPDATE ai_agents
-        SET tts_voice_id = $1, updated_at = NOW()
-        WHERE id = $2
-          AND NOT EXISTS (
-              SELECT 1 FROM tts_voice_profiles profile
-              WHERE profile.provider = $3
-                AND profile.model = $4
-                AND profile.voice_id = ai_agents.tts_voice_id
-          )
+        UPDATE ai_agents a
+        SET tts_voice_id = candidate.voice_id, updated_at = NOW()
+        FROM candidate
+        WHERE a.id = $4 AND (
+            NULLIF(btrim(a.tts_voice_id), '') IS NULL OR (
+                EXISTS (
+                    SELECT 1 FROM tts_voice_profiles old
+                    WHERE old.voice_id = a.tts_voice_id AND (old.provider, old.model) IN (
+                        ('stepfun', 'stepaudio-2.5-tts'), ('dashscope', 'qwen-audio-3.0-tts-plus')
+                    )
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM tts_voice_profiles p
+                    WHERE p.provider = $1 AND p.model = $2 AND p.voice_id = a.tts_voice_id
+                )
+            )
+        )
+        RETURNING a.tts_voice_id
         """,
-        voice_id,
-        agent_id,
-        TTS_PROVIDER,
-        TTS_MODEL,
+        TTS_PROVIDER, TTS_MODEL, gender_key, agent_id,
     )
-    if not changed:
-        current = await db.query_raw(
-            "SELECT tts_voice_id FROM ai_agents WHERE id = $1 LIMIT 1",
-            agent_id,
+    if not rows:
+        # A concurrent winner may have committed after the UPDATE's snapshot.
+        rows = await db.query_raw(
+            """
+            SELECT v.voice_id AS tts_voice_id, a.tts_voice_id AS stored_id
+            FROM ai_agents a LEFT JOIN tts_voice_profiles v
+              ON v.voice_id = a.tts_voice_id AND v.provider = $2 AND v.model = $3
+            WHERE a.id = $1
+            """,
+            agent_id, TTS_PROVIDER, TTS_MODEL,
         )
-        if not current or not current[0].get("tts_voice_id"):
-            raise LookupError("Agent voice assignment failed")
-        voice_id = str(current[0]["tts_voice_id"])
+    if not rows:
+        raise LookupError("Agent not found")
+    if not str(rows[0].get("tts_voice_id") or "").strip():
+        if str(rows[0].get("stored_id") or "").strip():
+            raise LookupError("Bound voice unavailable; select a replacement in agent settings")
+        raise LookupError(f"No enabled {gender_key} voice for this agent")
+    voice_id = str(rows[0]["tts_voice_id"])
     if agent is not None:
         _cache_voice_on_agent(agent, voice_id)
     return voice_id
@@ -150,60 +141,53 @@ async def ensure_agent_voice(agent: Any) -> str:
     agent_id = str(getattr(agent, "id"))
     rows = await db.query_raw(
         """
-        SELECT tts_voice_id, gender
-        FROM ai_agents
-        WHERE id = $1
-        LIMIT 1
+        SELECT v.voice_id AS tts_voice_id, a.gender
+        FROM ai_agents a LEFT JOIN tts_voice_profiles v
+          ON v.voice_id = a.tts_voice_id AND v.provider = $2 AND v.model = $3
+        WHERE a.id = $1
         """,
-        agent_id,
+        agent_id, TTS_PROVIDER, TTS_MODEL,
     )
-    current = (
-        str(rows[0].get("tts_voice_id") or "")
-        if rows
-        else str(getattr(agent, "ttsVoiceId", "") or "")
-    )
-    gender = (
-        str(rows[0].get("gender") or "")
-        if rows
-        else getattr(agent, "gender", None)
-    )
-    if await _voice_exists(current):
+    if not rows:
+        raise LookupError("Agent not found")
+    current = str(rows[0].get("tts_voice_id") or "")
+    if current.strip():
         _cache_voice_on_agent(agent, current)
         return current
     return await assign_random_voice(
-        agent_id=agent_id,
-        gender=gender,
-        agent=agent,
+        agent_id=agent_id, gender=rows[0].get("gender"), agent=agent,
     )
+
+
+async def _agent_voice_row(agent_id: str) -> dict:
+    # Do not filter on enabled: disabling only affects new draws. Fetch the
+    # identity and expression settings in one snapshot on both audio paths.
+    rows = await db.query_raw(
+        """
+        SELECT v.voice_id AS tts_voice_id, a.gender, a.tts_rate, a.tts_volume,
+               a.tts_instruction, a.tts_auto_emotion, a.tts_emotion_scale
+        FROM ai_agents a LEFT JOIN tts_voice_profiles v
+          ON v.voice_id = a.tts_voice_id AND v.provider = $2 AND v.model = $3
+        WHERE a.id = $1
+        """,
+        agent_id, TTS_PROVIDER, TTS_MODEL,
+    )
+    if not rows:
+        raise LookupError("Agent not found")
+    return rows[0]
 
 
 async def get_agent_tts_settings(agent_id: str) -> AgentTtsSettings:
     """Load the latest DB values so admin edits cross workers immediately."""
-    rows = await db.query_raw(
-        """
-        SELECT
-            tts_voice_id,
-            gender,
-            tts_rate,
-            tts_volume,
-            tts_instruction,
-            tts_auto_emotion,
-            tts_emotion_scale
-        FROM ai_agents
-        WHERE id = $1
-        LIMIT 1
-        """,
-        agent_id,
-    )
-    if not rows:
-        raise LookupError("Agent not found")
-    row = rows[0]
+    row = await _agent_voice_row(agent_id)
+    if not str(row.get("tts_voice_id") or "").strip():
+        await assign_random_voice(agent_id=agent_id, gender=row.get("gender"))
+        # A concurrent administrator may have assigned another voice *and*
+        # changed its style; do not pair the new voice with the stale style.
+        row = await _agent_voice_row(agent_id)
     voice_id = str(row.get("tts_voice_id") or "")
-    if not await _voice_exists(voice_id):
-        voice_id = await assign_random_voice(
-            agent_id=agent_id,
-            gender=str(row.get("gender") or ""),
-        )
+    if not voice_id.strip():
+        raise LookupError("Agent voice assignment failed")
     return AgentTtsSettings(
         voice_id=voice_id,
         rate=float(row.get("tts_rate") or DEFAULT_SPEECH_RATE),

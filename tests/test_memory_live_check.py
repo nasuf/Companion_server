@@ -44,6 +44,13 @@ async def test_check_failure_drops_every_checkable_row():
     assert diag["memory_live_check"]["status"] == "failed_closed"
 
 
+async def test_partial_lookup_failure_never_keeps_a_stale_voice_result():
+    with patch.object(live_check, "db") as db:
+        db.query_raw = AsyncMock(side_effect=[[{"id": "first"}], RuntimeError("db down")])
+        rows = [{"id": "first", "source": "user"}, {"id": "second", "source": "ai"}]
+        assert await live_check.keep_live_memories(rows, user_id="u", workspace_id="w") == []
+
+
 @pytest.mark.asyncio
 async def test_empty_or_unidentified_input_skips_the_query():
     with patch.object(live_check, "db") as db:

@@ -19,7 +19,7 @@ async def test_editor_and_delivery_preserve_overrides(monkeypatch, rate, instruc
     row = {"tts_voice_id": "cloned-voice", "tts_rate": rate,
            "tts_instruction": instruction}
     monkeypatch.setattr(voices, "db", SimpleNamespace(
-        query_raw=AsyncMock(side_effect=[[row], [{"exists": 1}]]),
+        query_raw=AsyncMock(return_value=[row]),
     ))
     monkeypatch.setattr(tts, "db", SimpleNamespace(
         query_raw=AsyncMock(side_effect=[[row], [{"id": "profile"}]]),

@@ -40,21 +40,16 @@ async def test_default_voice_is_read_from_the_library(monkeypatch):
     assert await voices.default_voice_for_gender(None) is None
 
 
-async def test_assignment_prefers_the_default_then_any_enabled_voice(monkeypatch):
-    query = AsyncMock(side_effect=[[{"voice_id": "Serena"}]])
-    execute = AsyncMock(return_value=1)
-    monkeypatch.setattr(voices, "db", SimpleNamespace(query_raw=query, execute_raw=execute))
-    assert await voices.assign_random_voice(agent_id="a1", gender="female") == "Serena"
-    assert query.await_count == 1
-
-    query = AsyncMock(side_effect=[[], [{"voice_id": "jingdiannvsheng"}]])
-    monkeypatch.setattr(voices, "db", SimpleNamespace(query_raw=query, execute_raw=execute))
-    assert await voices.assign_random_voice(agent_id="a2", gender="female") == "jingdiannvsheng"
-    assert "ORDER BY random()" in query.await_args.args[0]
+@pytest.mark.parametrize("gender", ["male", " MALE ", "男", "男性"])
+async def test_assignment_uses_the_same_gender_mapping_as_agent_creation(monkeypatch, gender):
+    query = AsyncMock(return_value=[{"tts_voice_id": "Theo Calm"}])
+    monkeypatch.setattr(voices, "db", SimpleNamespace(query_raw=query))
+    assert await voices.assign_random_voice(agent_id="a1", gender=gender) == "Theo Calm"
+    assert query.await_args.args[3] == "male"
 
 
 async def test_assignment_fails_loudly_without_any_enabled_voice(monkeypatch):
-    query = AsyncMock(side_effect=[[], []])
+    query = AsyncMock(side_effect=[[], [{"tts_voice_id": None, "stored_id": None}]])
     execute = AsyncMock()
     monkeypatch.setattr(voices, "db", SimpleNamespace(query_raw=query, execute_raw=execute))
     with pytest.raises(LookupError, match="No enabled male voice"):
@@ -91,7 +86,8 @@ async def test_no_agent_skips_the_lookup(monkeypatch):
 
 
 class _Tx:
-    def __init__(self):
+    def __init__(self, profile):
+        self.query_raw = AsyncMock(side_effect=[[], [profile]])
         self.execute_raw = AsyncMock(return_value=1)
 
     async def __aenter__(self):
@@ -102,10 +98,10 @@ class _Tx:
 
 
 async def test_set_default_clears_the_previous_default_in_one_transaction(monkeypatch):
-    tx = _Tx()
+    tx = _Tx(_profile())
     voices_list = [_profile(is_default=True)]
     database = SimpleNamespace(
-        query_raw=AsyncMock(side_effect=[[_profile()], voices_list]),
+        query_raw=AsyncMock(return_value=voices_list),
         tx=lambda: tx,
     )
     monkeypatch.setattr(tts, "db", database)
@@ -118,7 +114,7 @@ async def test_set_default_clears_the_previous_default_in_one_transaction(monkey
 
 
 async def test_disabled_voice_cannot_become_default(monkeypatch):
-    monkeypatch.setattr(tts, "db", SimpleNamespace(query_raw=AsyncMock(return_value=[_profile(enabled=False)])))
+    monkeypatch.setattr(tts, "db", SimpleNamespace(tx=lambda: _Tx(_profile(enabled=False))))
     with pytest.raises(HTTPException) as exc:
         await tts.set_default_voice_profile("p1")
     assert exc.value.status_code == 422
@@ -129,7 +125,7 @@ async def test_disabled_voice_cannot_become_default(monkeypatch):
     tts.VoiceProfilePatch(gender="male"),
 ])
 async def test_default_voice_cannot_leave_its_pool(monkeypatch, patch):
-    monkeypatch.setattr(tts, "db", SimpleNamespace(query_raw=AsyncMock(return_value=[_profile(is_default=True)])))
+    monkeypatch.setattr(tts, "db", SimpleNamespace(tx=lambda: _Tx(_profile(is_default=True))))
     with pytest.raises(HTTPException) as exc:
         await tts.update_voice_profile("p1", patch)
     assert exc.value.status_code == 409
@@ -137,7 +133,7 @@ async def test_default_voice_cannot_leave_its_pool(monkeypatch, patch):
 
 async def test_default_clone_cannot_be_removed(monkeypatch):
     profile = _profile(source="cloned", is_default=True)
-    monkeypatch.setattr(tts, "db", SimpleNamespace(query_raw=AsyncMock(return_value=[profile])))
+    monkeypatch.setattr(tts, "db", SimpleNamespace(tx=lambda: _Tx(profile)))
     with pytest.raises(HTTPException) as exc:
         await tts.delete_voice_profile("p1")
     assert exc.value.status_code == 409
@@ -202,7 +198,7 @@ async def test_agent_probability_is_saved_only_when_sent(monkeypatch, body, keep
     ))
 
     assert "tts_output_probability = CASE WHEN $8" in database.execute_raw.await_args.args[0]
-    assert database.execute_raw.await_args.args[8:] == (keep, value)
+    assert database.execute_raw.await_args.args[8:10] == (keep, value)
     assert result["output_probability"] == stored
     assert result["global_output_probability"] == 20
 

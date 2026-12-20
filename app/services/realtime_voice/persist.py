@@ -3,9 +3,9 @@
 Rows are marked hiddenFromTimeline: the call is heard, not read, so the chat
 history never lists them, while memory extraction and chat context still do.
 
-Memory extraction is NOT done per-utterance. Instead, transcripts are
-persisted as normal messages and extracted in batch at call end via the
-standard text-chat watermark pipeline (_bg_memory_pipeline). This avoids:
+Transcripts are persisted immediately. Longer calls checkpoint groups of
+completed exchanges in the background and flush the tail at hang-up via
+the standard text-chat watermark pipeline (_bg_memory_pipeline). This avoids:
   1. Duplicate extraction (text-chat pipeline would re-extract voice rows)
   2. Context-free extraction (single utterances lack conversation context)
   3. Blocking playback with LLM calls
@@ -13,6 +13,7 @@ standard text-chat watermark pipeline (_bg_memory_pipeline). This avoids:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from prisma import Json
@@ -64,11 +65,11 @@ async def save_assistant_transcript(
 ) -> str | None:
     """Persist an assistant utterance. No memory extraction here."""
     content = " ".join(text.split())
-    if not content:
+    if not content or interrupted:
+        # The server cannot tell how much of a partially played utterance the
+        # listener heard. Never turn the unplayed tail into a persona fact.
         return None
     metadata = _metadata(model)
-    if interrupted:
-        metadata["interrupted"] = True
     if user_message_id:
         metadata["reply_to"] = user_message_id
     created = await db.message.create(
@@ -88,31 +89,78 @@ async def save_assistant_transcript(
 _EXTRACTION_BATCH = 60
 # A 28-minute call stores ~200 rows; leave room for a text backlog before it.
 _MAX_EXTRACTION_ROUNDS = 12
+_CHECKPOINT_DELAY_S = 45.0
+_CHECKPOINT_USER_LINES = 3
 
 
-def schedule_end_of_call_extraction(
-    *,
-    user_id: str,
-    workspace_id: str | None,
-    conversation_id: str,
-    agent_id: str | None,
-    message_ids: list[str],
-) -> None:
-    """Run the text-chat memory pipeline over this call's transcript rows.
+class CallMemoryBuffer:
+    """One serial consumer per call. Keep IDs, never copies of utterances.
 
-    The pipeline only extracts persisted rows it can identify, so the call
-    passes the ids it stored; without them every run failed with
-    source_identity_missing and the call waited for the next text message.
+    Only confirmed transcript writes enter the buffer. Ordinary dialogue is
+    available to the ongoing Omni session immediately; this worker handles
+    longer-term storage without blocking the next reply.
     """
-    if not message_ids:
-        return
-    fire_background(_run_extraction(
-        user_id=user_id,
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
-        agent_id=agent_id,
-        message_ids=list(dict.fromkeys(message_ids)),
-    ))
+
+    def __init__(self, *, user_id: str, workspace_id: str | None,
+                 conversation_id: str, agent_id: str) -> None:
+        self._scope = dict(user_id=user_id, workspace_id=workspace_id,
+                           conversation_id=conversation_id, agent_id=agent_id)
+        self._pending: list[str] = []
+        self._worker: asyncio.Task | None = None
+        self._timer: asyncio.TimerHandle | None = None
+        self._user_lines = 0
+        self._closed = False
+        self._failed = False
+        self._flush_requested = False
+
+    def record(self, message_id: str | None, *, user: bool) -> None:
+        if not message_id or self._closed or message_id in self._pending:
+            return
+        self._pending.append(message_id)
+        self._user_lines += int(user)
+        if self._failed:
+            return
+        if user and self._timer is None:
+            self._timer = asyncio.get_running_loop().call_later(_CHECKPOINT_DELAY_S, self._checkpoint)
+        # Prefer complete exchanges. A silence or missing reply still has a
+        # deadline, and even repeated user-only fragments are bounded.
+        if ((not user and self._user_lines >= _CHECKPOINT_USER_LINES)
+                or len(self._pending) >= _EXTRACTION_BATCH):
+            self._checkpoint()
+
+    def _checkpoint(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        self._flush_requested = True
+        if (self._pending and (self._closed or not self._failed)
+                and (self._worker is None or self._worker.done())):
+            self._worker = fire_background(self._drain())
+
+    async def _drain(self) -> None:
+        while self._pending and (self._flush_requested or self._closed):
+            self._flush_requested = False
+            final = self._closed
+            batch, self._pending = self._pending, []
+            self._user_lines = 0
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+            if not await _run_extraction(**self._scope, message_ids=batch):
+                # Keep the original source IDs for a single hang-up flush.
+                # The normal pipeline owns the per-side cursors, receipts
+                # and scope validation, including partial writes.
+                self._failed = True
+                self._pending = batch + self._pending
+                if self._closed and not final:
+                    continue
+                return
+
+    def finish(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._checkpoint()
 
 
 def _metadata(model: str) -> dict:
@@ -138,7 +186,7 @@ async def _run_extraction(
     conversation_id: str,
     agent_id: str | None,
     message_ids: list[str],
-) -> None:
+) -> bool:
     """Extract the call in chronological batches until both sides catch up.
 
     Each run advances the per-side watermark by one bounded page, so a long
@@ -157,7 +205,7 @@ async def _run_extraction(
     rounds = 0
     outcome = "completed"
     logger.info(
-        "[realtime-voice] end-of-call extraction conv=%s rows=%d",
+        "[realtime-voice] transcript extraction conv=%s rows=%d",
         conversation_id[:8], len(message_ids),
     )
     try:
@@ -175,6 +223,9 @@ async def _run_extraction(
                     workspace_id=workspace_id,
                     source_message_ids=batch,
                 )
+                if len(results) != 2 or {r.side for r in results} != {"user", "ai"}:
+                    outcome = "incomplete"
+                    break
                 stored += sum(r.memory_count or 0 for r in results)
                 if any(r.status in {"failed", "disabled"} for r in results):
                     outcome = ",".join(f"{r.side}:{r.reason}" for r in results if r.status in {"failed", "disabled"})
@@ -185,9 +236,10 @@ async def _run_extraction(
                 outcome = "round_limit"
     except Exception as exc:
         outcome = f"error:{type(exc).__name__}"
-        logger.warning("[realtime-voice] end-of-call extraction failed: %s", exc)
+        logger.warning("[realtime-voice] transcript extraction failed: %s", exc)
     logger.log(
         logging.INFO if outcome == "completed" else logging.WARNING,
-        "[realtime-voice] end-of-call extraction %s conv=%s rounds=%d memories=%d",
+        "[realtime-voice] transcript extraction %s conv=%s rounds=%d memories=%d",
         outcome, conversation_id[:8], rounds, stored,
     )
+    return outcome == "completed"

@@ -76,7 +76,7 @@ def _reply_decoration_signal(reply_emotion: dict | None) -> tuple[str | None, in
     label = str(reply_emotion.get("emotion") or "").strip() or None
     try:
         intensity = int(float(reply_emotion.get("intensity", 0)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         intensity = 0
     return label, max(0, min(100, intensity))
 

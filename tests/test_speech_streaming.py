@@ -95,7 +95,7 @@ async def test_reads_the_text_in_the_agent_voice_and_meters_per_token(sessions):
     update, item, create = session.sent
     assert update["session"]["voice"] == "Serena"
     assert update["session"]["turn_detection"] is None
-    assert update["session"]["instructions"].endswith("朗读要求：像微信语音。 语速稍慢。")
+    assert update["session"]["instructions"].endswith("说话方式：像微信语音。 语速稍慢。")
     assert "「刚下班到家，累瘫了。」" in item["item"]["content"][0]["text"]
     assert create["type"] == "response.create"
     assert result.request_id == "resp_1" and result.model == "qwen3.8-omni-flash-realtime"
@@ -114,7 +114,7 @@ async def test_a_wrong_reading_is_retried_once_and_both_are_billed(sessions):
     assert len(opened) == 2 and result.request_id == "resp_2"
     one = (120 * 1.5 + 10 * 4.5 + 30 * 12.0) / 1_000_000
     assert result.cost_cny == pytest.approx(2 * one)
-    assert "朗读要求" not in opened[0].sent[0]["session"]["instructions"]
+    assert "说话方式" not in opened[0].sent[0]["session"]["instructions"]
 
 
 async def test_two_wrong_readings_fail(sessions):
@@ -122,6 +122,28 @@ async def test_two_wrong_readings_fail(sessions):
     script.extend([FakeSession(read_events("答非所问")), FakeSession(read_events("还是答非所问"))])
     with pytest.raises(tts.SpeechSynthesisError, match="verbatim"):
         await tts.synthesize_speech(text="你今天怎么样？", voice_id="Serena", instruction=None)
+
+
+@pytest.mark.parametrize("session", [
+    {"voice": "SomeoneElse"},
+    {"voice": "Serena", "audio": {"output": {"voice": "SomeoneElse"}}},
+    {"audio": {"output": {"format": {"sample_rate": 16000}}}},
+])
+async def test_recording_never_uses_a_different_voice_or_format(sessions, session):
+    script, _ = sessions
+    script.append(FakeSession([{"type": "session.updated", "session": session}, *read_events("你好")]))
+    with pytest.raises(tts.SpeechSynthesisError, match="Unexpected output"):
+        await tts.synthesize_speech(text="你好", voice_id="Serena", instruction=None)
+
+
+async def test_matching_transcript_does_not_authorize_partial_audio(sessions):
+    script, opened = sessions
+    partial = read_events("我在听")
+    partial[-1]["response"]["status"] = "incomplete"
+    script.extend([FakeSession(partial), FakeSession(read_events("我在听", pcm=PCM + b"x"))])
+    with pytest.raises(tts.SpeechSynthesisError, match="verbatim"):
+        await tts.synthesize_speech(text="我在听", voice_id="Mia", instruction=None)
+    assert len(opened) == 2
 
 
 @pytest.mark.parametrize(("events", "match"), [

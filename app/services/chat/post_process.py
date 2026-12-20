@@ -535,6 +535,11 @@ async def _pipeline_with_watermark(
                 return outcome("failed", exc.reason, 0, "unknown")
             return outcome("excluded", "reserved_messages", 0, "advanced")
         return outcome("excluded", "reserved_messages", 0)
+    from app.services.memory.recording.chat_sources import interrupted_voice_reply
+    # Keep such rows in the inspected page for cursor / policy receipts, but
+    # never let a cancelled sentence disambiguate a later user response.
+    recent = [m for m in recent if not interrupted_voice_reply(m.get("role"), m.get("metadata"))]
+    context_msgs = [m for m in context_msgs if not interrupted_voice_reply(m.get("role"), m.get("metadata"))]
     context_msgs = _context_before_targets(context_msgs, new_target_msgs, recent, target_role)
     evidence_message_ids = [
         str(m.get("id"))

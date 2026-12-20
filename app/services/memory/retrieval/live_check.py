@@ -37,6 +37,8 @@ async def keep_live_memories(memories, *, user_id: str, workspace_id: str | None
         return memories
 
     def _key(m) -> tuple[str, str]:
+        if isinstance(m, dict):
+            return ("ai" if m.get("source") == "ai" else "user", m.get("id") or "")
         return ("ai" if getattr(m, "source", "user") == "ai" else "user", getattr(m, "id", "") or "")
 
     wanted: dict[str, set[str]] = {}
@@ -58,6 +60,7 @@ async def keep_live_memories(memories, *, user_id: str, workspace_id: str | None
             live.update((side, r["id"]) for r in rows)
         status = "checked"
     except Exception as exc:
+        live.clear()
         logger.warning("Memory live check failed: %s", type(exc).__name__)
         status = "failed_closed"
     kept = [m for m in memories if not _key(m)[1] or _key(m) in live]

@@ -40,6 +40,9 @@ async def postgres_enrollment(monkeypatch):
             ).removesuffix(";") + " ON COMMIT DROP"
             await transaction.execute_raw(table_sql)
             await transaction.execute_raw(
+                'CREATE UNIQUE INDEX ON tts_voice_profiles ("provider", "model", "voice_id")',
+            )
+            await transaction.execute_raw(
                 'ALTER TABLE tts_voice_profiles ADD COLUMN "is_default" BOOLEAN NOT NULL DEFAULT false',
             )
             await transaction.execute_raw(
@@ -124,3 +127,13 @@ async def test_database_rejection_rolls_the_provider_clone_back(
     assert response.status_code == 503
     assert response.json()["detail"] == "音色保存失败，请重试"
     flow.remove.assert_awaited_once()
+
+
+async def test_duplicate_enrollment_does_not_delete_an_existing_voice(postgres_enrollment):
+    flow = postgres_enrollment
+    assert (await upload(flow)).status_code == 200
+    await flow.db.execute_raw("INSERT INTO ai_agents (tts_voice_id) VALUES ('cloned-test')")
+    assert (await upload(flow)).status_code == 409
+    flow.remove.assert_not_awaited()
+    library = await flow.client.get("/admin-api/tts/voices")
+    assert [row["agent_count"] for row in library.json()["voices"]] == [1]

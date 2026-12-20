@@ -59,7 +59,7 @@ class TestSessionUpdateEvent:
         assert session["voice"] == "Serena"
         assert session["audio"] == {
             "input": {"format": {"type": "pcm", "sample_rate": 24000}},
-            "output": {"format": {"type": "pcm", "sample_rate": 24000}},
+            "output": {"voice": "Serena", "format": {"type": "pcm", "sample_rate": 24000}},
         }
         td = session["turn_detection"]
         assert td["type"] == "server_vad"
@@ -346,6 +346,8 @@ class TestVoiceBridge:
         bridge, _, client_sent = self._make_bridge()
 
         # Accumulate transcript deltas
+        await bridge.feed_provider_event({"type": "response.audio.delta", "delta": "AAE="})
+        bridge._playback_until = 0
         await bridge.feed_provider_event({
             "type": "response.audio_transcript.delta",
             "delta": "蓝色",
@@ -432,6 +434,7 @@ class TestVoiceBridge:
         # Deleted once the reply is done: deleting during generation can
         # close the DashScope session.
         assert provider_sent == []
+        bridge._playback_until = 0  # the original (non-echo) playback drained
         await bridge.feed_provider_event({"type": "response.done", "response": {"status": "completed"}})
         assert [e["type"] for e in provider_sent] == ["conversation.item.delete"]
         assert provider_sent[0]["item_id"] == "e1"
@@ -446,6 +449,7 @@ class TestVoiceBridge:
         await bridge.feed_provider_event({"type": "input_audio_buffer.speech_started", "item_id": "b1"})
         await bridge.feed_provider_event({
             "type": "conversation.item.input_audio_transcription.completed", "item_id": "b1", "transcript": "嗯。"})
+        bridge._playback_until = 0
         await bridge.feed_provider_event({"type": "response.done", "response": {"status": "completed"}})
         assert [e["type"] for e in provider_sent] == ["conversation.item.delete"]
         assert not any(e["type"] == "speech.started" for e in client_sent[1:])
@@ -533,6 +537,9 @@ class TestVoiceBridge:
             "type": "conversation.item.input_audio_transcription.completed",
             "transcript": "你好",
         })
+        await bridge._reply_task
+        await bridge.feed_provider_event({"type": "response.audio.delta", "delta": "AAE="})
+        bridge._playback_until = 0
         await bridge.feed_provider_event({
             "type": "response.done",
             "response": {
@@ -546,6 +553,7 @@ class TestVoiceBridge:
         assert len(pairs) == 2
         assert pairs[0]["role"] == "user"
         assert pairs[1]["role"] == "assistant"
+        assert pairs[1]["interrupted"] is False
 
     @pytest.mark.asyncio
     async def test_close_idempotent(self):
@@ -571,18 +579,6 @@ class TestVoiceEndpoint:
         source = _VOICE.read_text()
         assert "configure_session" in source
         assert "silence_duration_ms" in source
-
-    def test_endpoint_schedules_end_of_call_extraction(self):
-        """voice.py should trigger extraction at call end, not per-utterance."""
-        source = _VOICE.read_text()
-        assert "schedule_end_of_call_extraction" in source
-        assert "process_memory_pipeline" not in source
-
-    def test_endpoint_resolves_the_shared_agent_voice(self):
-        """Calls use the agent's library voice, the one its voice messages use."""
-        source = _VOICE.read_text()
-        assert 'getattr(conv.agent, "ttsVoiceId"' not in source
-        assert "ensure_agent_voice(conv.agent)" in source
 
     def test_no_provider_fallback_remains(self):
         """DashScope is the only voice provider: no StepFun setting or fallback."""
@@ -668,7 +664,7 @@ def _endpoint_fixtures(monkeypatch, endpoint, conv):
     monkeypatch.setattr(endpoint, "load_call_context", context)
     monkeypatch.setattr(endpoint, "connect_realtime", lambda *_: _FakeProviderConnection())
     monkeypatch.setattr(
-        endpoint, "get_effective_realtime_model",
+        endpoint, "resolve_agent_tts_model",
         AsyncMock(return_value="qwen3.8-omni-flash-realtime"),
     )
 
@@ -691,14 +687,16 @@ async def test_call_dials_the_agent_voice_or_reports_an_empty_library(monkeypatc
         seen.update(voice=voice, **kwargs)
         raise RealtimeSetupError("session rejected")
 
-    async def ensure_agent_voice(agent):
+    async def load_voice(agent_id):
+        assert agent_id == "agent-1"
         if lookup is None:
             raise LookupError("No enabled female voice in the library")
-        return lookup
+        return SimpleNamespace(voice_id=lookup, rate=0.9, volume=25, instruction=None,
+                               auto_emotion=True, emotion_scale=1.0)
 
     monkeypatch.setattr(endpoint, "release_call", release_call)
     monkeypatch.setattr(endpoint, "configure_session", configure_session)
-    monkeypatch.setattr(endpoint, "ensure_agent_voice", ensure_agent_voice)
+    monkeypatch.setattr(endpoint, "get_agent_tts_settings", load_voice)
 
     ws = _FakeVoiceSocket()
     await endpoint.voice_websocket(ws, "conv-1")
@@ -977,6 +975,8 @@ async def test_finished_call_meters_usage_and_schedules_extraction(monkeypatch):
 
     def make_bridge(**kwargs):
         built.update(kwargs)
+        kwargs["memory"].record("msg-u1", user=True)
+        kwargs["memory"].record("msg-a1", user=False)
         return FakeBridge(kwargs["stats"])
 
     stored: list = []
@@ -991,24 +991,35 @@ async def test_finished_call_meters_usage_and_schedules_extraction(monkeypatch):
         metered.append({"usage": usage, **kwargs})
 
     monkeypatch.setattr(endpoint, "release_call", none)
-    monkeypatch.setattr(endpoint, "ensure_agent_voice", AsyncMock(return_value="Serena"))
+    monkeypatch.setattr(endpoint, "get_agent_tts_settings", AsyncMock(return_value=SimpleNamespace(
+        voice_id="Serena", rate=0.9, volume=25, instruction="柔和连读。",
+        auto_emotion=False, emotion_scale=1.0)))
     monkeypatch.setattr(endpoint, "configure_session", none)
     monkeypatch.setattr(endpoint, "_bridge", make_bridge)
     monkeypatch.setattr(call_stats, "persist", store)
     monkeypatch.setattr(endpoint, "schedule_user_present", lambda _: None)
     monkeypatch.setattr(endpoint, "_run_pumps", none)
     monkeypatch.setattr(endpoint, "_record_call_usage", record)
-    monkeypatch.setattr(endpoint, "schedule_end_of_call_extraction", lambda **kw: extracted.append(kw))
+    from app.services.realtime_voice import persist
+
+    async def extract(**kwargs):
+        extracted.append(kwargs)
+        return True
+
+    monkeypatch.setattr(persist, "_run_extraction", extract)
 
     ws = _FakeVoiceSocket()
     await endpoint.voice_websocket(ws, "conv-1")
 
     assert ws.sent[0]["type"] == "ready" and ws.sent[0]["voice"] == "Serena"
     assert ws.sent[0]["model"] == "qwen3.8-omni-flash-realtime"
+    assert built["output_volume"] == 25
+    assert "柔和连读" in built["voice_hint"] and "语速稍慢" in built["voice_hint"]
     assert metered == [{
         "usage": _CALL_USAGE, "model": "qwen3.8-omni-flash-realtime",
         "conversation_id": "conv-1", "agent_id": "agent-1", "user_id": "user-1",
     }]
+    await built["memory"]._worker
     assert extracted == [{
         "user_id": "user-1", "workspace_id": None, "conversation_id": "conv-1",
         "agent_id": "agent-1", "message_ids": ["msg-u1", "msg-a1"],

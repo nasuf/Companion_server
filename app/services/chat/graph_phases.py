@@ -20,6 +20,7 @@ from app.services.time_domain.followup import guard_optional_questions
 async def load_turn(ctx):
     services = ctx.services
     from app.services.chat import context_policy
+    from app.services.memory.recording.chat_sources import interrupted_voice_reply
 
     ctx.history_fetch_limit = context_policy.history_fetch_limit(
         context_policy.current().main_history_tokens
@@ -29,7 +30,10 @@ async def load_turn(ctx):
         order={"createdAt": "desc"},
         take=ctx.history_fetch_limit,
     )
-    ctx.recent_messages.reverse()
+    ctx.recent_messages = [
+        m for m in reversed(ctx.recent_messages)
+        if not interrupted_voice_reply(m.role, m.metadata)
+    ]
     ctx.messages_dicts = [
         {
             "id": getattr(m, "id", None),
@@ -1575,17 +1579,26 @@ async def normalize_reply(ctx):
                 type(voice_error).__name__,
             )
     if ctx.prepared_voice is not None:
+        # Synthesis can take several seconds. A correction, including a
+        # spoken turn on the same conversation, supersedes an unsent answer.
+        from app.services.chat.reply_post_process import (
+            TurnSuperseded, _reply_decoration_signal, has_newer_user_message,
+        )
+
+        if ctx.reply_index_offset == 0 and await has_newer_user_message(
+            ctx.conversation_id, ctx.covered_until_user_ts,
+        ):
+            raise TurnSuperseded()  # graph cleanup discards the unbound audio
         ctx.voice_data: dict = {
             "text": ctx.prepared_voice.transcript,
             "index": ctx.reply_index_offset,
             "display_mode": "voice",
             "attachments": [ctx.prepared_voice.metadata],
         }
-        if reply_emotion.get("emotion"):
-            ctx.voice_data["ai_emotion"] = reply_emotion["emotion"]
-            ctx.voice_data["emotion_intensity"] = int(
-                reply_emotion.get("intensity", 0) or 0
-            )
+        label, intensity = _reply_decoration_signal(reply_emotion)
+        if label:
+            ctx.voice_data["ai_emotion"] = label
+            ctx.voice_data["emotion_intensity"] = intensity
         ctx.emitted_replies.append(ctx.voice_data)
     else:
         async for evt in services._emit_replies(
@@ -1683,6 +1696,12 @@ async def persist_reply(ctx):
             services.logger.exception("offering receive mark failed")
     if ctx.prepared_voice is not None:
         if ctx.first_assistant_message_id:
+            from app.services.relationship.ai_mood import save_ai_mood
+
+            await save_ai_mood(
+                ctx.conversation_id, ctx.voice_data.get("ai_emotion"),
+                ctx.voice_data.get("emotion_intensity", 0),
+            )
             try:
                 from app.services.speech_output.delivery import (
                     bind_prepared_voice_output,

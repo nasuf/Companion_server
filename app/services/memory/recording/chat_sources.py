@@ -13,8 +13,17 @@ def _valid_id(value):
     return isinstance(value, str) and 0 < len(value) <= 200
 
 
+def interrupted_voice_reply(role: str | None, metadata: object) -> bool:
+    """The generated tail of a cut-off call reply was not necessarily heard."""
+    return (role == "assistant" and isinstance(metadata, dict)
+            and metadata.get("channel") == "realtime_voice"
+            and metadata.get("interrupted") is True)
+
+
 def excluded_from_chat_extraction(message: dict) -> bool:
     metadata = message.get("metadata") or {}
+    if interrupted_voice_reply(message.get("role"), metadata):
+        return True
     if metadata.get("human_takeover") or metadata.get("memory_confirmation"):
         return True
     if metadata.get("real_world_type") == "gift":
@@ -114,4 +123,31 @@ async def load_chat_sources(*, conversation_id: str, user_id: str, workspace_id:
     if any(sum(r['role'] == role and not r['_memory_context_only'] for r in rows) > 100
            for role in ('user', 'assistant')):
         raise MemoryProgressError("source_batch_limit")
+    # A call may start with "对，就是那个" or a correction to a text message.
+    # Anchor disambiguation to the first persisted utterance of this batch.
+    # Never advance the cursor, claim evidence or extract facts from these
+    # earlier rows on a first run. A separate conversation cannot contribute.
+    if (not messages and rows and explicit and not reply_turn_id
+            and all((r.get("metadata") or {}).get("channel") == "realtime_voice" for r in rows)):
+        try:
+            preceding = await db.query_raw("""
+                SELECT m.id,m.role,m.content,m.metadata,m.created_at AS "createdAt"
+                FROM messages first_row JOIN conversations c ON c.id=first_row.conversation_id
+                JOIN chat_workspaces w ON w.id=c.workspace_id AND w.user_id=c.user_id AND w.agent_id=c.agent_id
+                JOIN messages m ON m.conversation_id=c.id
+                WHERE first_row.id=$4 AND c.id=$1 AND c.user_id=$2 AND c.workspace_id=$3
+                  AND NOT c.is_deleted AND w.status='active'
+                  AND m.role IN ('user','assistant')
+                  AND (m.created_at,m.id)<(first_row.created_at,first_row.id)
+                  AND m.created_at > first_row.created_at - interval '3 hours'
+                ORDER BY m.created_at DESC,m.id DESC LIMIT 12
+                """, conversation_id, user_id, workspace_id, rows[0]["id"])
+        except Exception as exc:
+            raise MemoryProgressError("source_read_unavailable") from exc
+        prior = [
+            dict(row, _memory_context_only=True) for row in reversed(preceding)
+            if not excluded_from_chat_extraction(row)
+            and not (row.get("metadata") or {}).get("component_card")
+        ]
+        rows = history_rows(prior) + rows
     return rows

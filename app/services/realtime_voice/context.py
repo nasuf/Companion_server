@@ -15,6 +15,7 @@ from app.services.realtime_voice.instructions import (
     earlier_session_note,
     greeting_cue,
     history_turns,
+    is_small_talk,
     last_contact_line,
     persona_from_agent,
 )
@@ -32,6 +33,8 @@ async def load_call_context(
     user_id: str,
     workspace_id: str | None,
     conversation_id: str,
+    voice_hint: str = "",
+    auto_emotion: bool = True,
 ) -> tuple[PersonaFacts, str, list[dict[str, str]], str]:
     """Load everything needed to configure a voice session.
 
@@ -52,7 +55,15 @@ async def load_call_context(
     # Only the current session is replayed word for word; an earlier one
     # reaches the model as its recap (see earlier_session_note).
     history = history_turns(current)
-    if earlier:
+    # Older recaps must not delay or displace a live text-to-call handoff.
+    # Keep the latest dialogue in its original roles, never paste it into
+    # a system prompt or the synthetic user cue.
+    has_topic = any(t["role"] == "user" and not is_small_talk(t["text"]) for t in history)
+    cue = greeting_cue(
+        gap, was_call=was_call, last_role=history[-1]["role"] if history else None,
+        has_topic=has_topic,
+    )
+    if earlier and not has_topic:
         ago = _seconds_since(earlier[-1].get("createdAt"))
         recap = await _earlier_recap(conversation_id, earlier, ago)
         history = [{"role": "system", "text": earlier_session_note(recap, ago)}, *history]
@@ -62,10 +73,12 @@ async def load_call_context(
         ai_memories,
         has_history=bool(recent),
         dynamic=dynamic,
+        voice_hint=voice_hint,
+        auto_emotion=auto_emotion,
         last_contact=last_contact_line(gap, was_call=was_call),
         activity_history=activity_history,
     )
-    return persona, instructions, history, greeting_cue(gap, was_call=was_call)
+    return persona, instructions, history, cue
 
 
 async def load_dynamic_context(
@@ -146,21 +159,31 @@ async def _gather_all(
 ) -> tuple[list, list, list, DynamicContext, list[str]]:
     """Parallel load of all call setup data."""
     agent_id = getattr(agent, "id", None)
+    # Optional context must never hold a call open indefinitely, especially
+    # during setup before the conversation lock's periodic renewal starts.
+    async def bounded(coro):
+        async with asyncio.timeout(2.5):
+            return await coro
+
     results = await asyncio.gather(
-        load_core_memory_strings(user_id=user_id, workspace_id=workspace_id, source="user"),
-        load_core_memory_strings(user_id=user_id, workspace_id=workspace_id, source="ai"),
-        _recent_messages(conversation_id),
-        load_dynamic_context(
+        bounded(load_core_memory_strings(user_id=user_id, workspace_id=workspace_id, source="user")),
+        bounded(load_core_memory_strings(user_id=user_id, workspace_id=workspace_id, source="ai")),
+        bounded(_recent_messages(conversation_id)),
+        bounded(load_dynamic_context(
             agent_id=agent_id,
             user_id=user_id,
             conversation_id=conversation_id,
-        ),
-        _activity_history(user_id, workspace_id),
+        )),
+        bounded(_activity_history(user_id, workspace_id)),
         return_exceptions=True,
     )
     user_memories = _or_empty(results[0], "user core memories")
     ai_memories = _or_empty(results[1], "ai core memories")
-    recent = _or_empty(results[2], "recent messages")
+    if isinstance(results[2], BaseException):
+        # Do not make an established relationship sound like a first meeting.
+        from app.services.realtime_voice.provider import RealtimeSetupError
+        raise RealtimeSetupError("conversation history unavailable") from results[2]
+    recent = results[2]
     dynamic = results[3] if isinstance(results[3], DynamicContext) else DynamicContext()
     if isinstance(results[3], BaseException):
         logger.warning("[realtime-voice] dynamic context failed: %s", results[3])
@@ -241,24 +264,45 @@ async def _earlier_recap(conversation_id: str, earlier: list[dict], ago: float |
 
 
 async def _recent_messages(conversation_id: str) -> list[dict]:
+    from app.services.chat.message_utils import is_offering_received_notice
+    from app.services.memory.recording.chat_sources import interrupted_voice_reply
+
     # Text replies are split into bubble rows (up to 4 per reply), so read
     # enough rows for history_turns to fill its limit after merging them.
     rows = await db.message.find_many(
         where={"conversationId": conversation_id},
-        order={"createdAt": "desc"},
+        order=[{"createdAt": "desc"}, {"id": "desc"}],
         take=40,
     )
     messages = []
     for row in reversed(rows):
         metadata = row.metadata if isinstance(row.metadata, dict) else {}
-        if row.role not in {"user", "assistant"} or not (row.content or "").strip():
+        if row.role not in {"user", "assistant"} or interrupted_voice_reply(row.role, metadata):
             continue
-        if metadata.get("component_card"):
+        if (metadata.get("component_card") or is_offering_received_notice(metadata)
+                or metadata.get("human_takeover") or metadata.get("memory_confirmation")):
             continue  # activity cards are UI, not something either side said
+        content = (row.content or "").strip()
+        # Carry useful media context, never URLs, raw web pages, UI actions
+        # or text-chat prompt instructions into the call.
+        if row.role == "user":
+            attachments = metadata.get("attachments")
+            for item in (attachments[:4] if isinstance(attachments, list) else []):
+                if not isinstance(item, dict):
+                    continue
+                if item.get("kind") == "image" and item.get("vision_summary"):
+                    content += " [分享的图片：" + str(item["vision_summary"])[:140] + "]"
+                if item.get("kind") == "audio" and not content and item.get("transcription_text"):
+                    content = str(item["transcription_text"])
+            link = metadata.get("link_card")
+            if isinstance(link, dict) and link.get("title"):
+                content += " [分享的链接标题：" + str(link["title"])[:100] + "]"
+        if not content.strip():
+            continue
         messages.append({
             "id": getattr(row, "id", None),  # recap cache anchor
             "role": row.role,
-            "content": row.content or "",
+            "content": content,
             "createdAt": row.createdAt,
             "channel": metadata.get("channel"),
         })
