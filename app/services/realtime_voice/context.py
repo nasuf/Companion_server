@@ -7,7 +7,9 @@ import logging
 from datetime import datetime, timezone
 
 from app.db import db
+from app.services.chat.live_dialogue import LiveDialogue, clip_dialogue
 from app.services.memory.core_memory import load_core_memory_strings
+from app.services.realtime_voice.dialogue_sync import DialogueSync, spoken_row
 from app.services.realtime_voice.instructions import (
     DynamicContext,
     PersonaFacts,
@@ -35,6 +37,7 @@ async def load_call_context(
     conversation_id: str,
     voice_hint: str = "",
     auto_emotion: bool = True,
+    sync: DialogueSync | None = None,
 ) -> tuple[PersonaFacts, str, list[dict[str, str]], str]:
     """Load everything needed to configure a voice session.
 
@@ -54,7 +57,20 @@ async def load_call_context(
     earlier, current = _split_sessions(recent)
     # Only the current session is replayed word for word; an earlier one
     # reaches the model as its recap (see earlier_session_note).
-    history = history_turns(current)
+    if sync is not None:
+        sync.seed(recent, current)
+    focus = sync.focus if sync is not None else LiveDialogue.from_rows(current)
+    if focus.changes:
+        user_memories = [m for m in user_memories if not focus.blocks(str(m))]
+    # A bounded dialogue window, not a fixed number of database bubbles.
+    history = history_turns(current, limit=16, channels=sync.channels if sync else None)
+    if focus.changes:
+        for change in reversed(focus.changes):
+            if change.text not in " ".join(row["text"] for row in history):
+                history.insert(0, {"role": "user", "text": "【本段对话中已更正】" + change.text})
+                if sync:
+                    sync.channels.insert(0, change.channel)
+
     # Older recaps must not delay or displace a live text-to-call handoff.
     # Keep the latest dialogue in its original roles, never paste it into
     # a system prompt or the synthetic user cue.
@@ -66,6 +82,19 @@ async def load_call_context(
     if earlier and not has_topic:
         ago = _seconds_since(earlier[-1].get("createdAt"))
         recap = await _earlier_recap(conversation_id, earlier, ago)
+        if not recap and ago is not None and ago <= 86400:
+            # Never paste untrusted text into a system instruction. A single
+            # substantive message is enough to resume an unfinished plan.
+            ref = next((m for m in reversed(earlier) if m["role"] == "user"
+                        and m.get("evidence_text", m["content"])
+                        and not is_small_talk(m.get("evidence_text", m["content"]))
+                        and (_seconds_since(m.get("createdAt")) or 0) <= 86400), None)
+            if ref:
+                from app.services.time_domain.timestamps import local_clock
+                old = f"【历史发言 {local_clock(ref['createdAt'])}】" + clip_dialogue(ref.get("evidence_text",ref["content"]), 180)
+                history.insert(0, {"role": "user", "text": old})
+                if sync:
+                    sync.channels.insert(0, ref.get("channel") or "text")
         history = [{"role": "system", "text": earlier_session_note(recap, ago)}, *history]
     instructions = build_instructions(
         persona,
@@ -105,7 +134,10 @@ async def load_dynamic_context(
         logger.debug("[realtime-voice] time context unavailable")
 
     try:
-        from app.services.relationship.intimacy import get_relationship_stage, get_topic_intimacy
+        from app.services.relationship.intimacy import (
+            get_relationship_stage,
+            get_topic_intimacy,
+        )
         if agent_id and user_id:
             score = await get_topic_intimacy(agent_id, user_id)
             intimacy_stage = get_relationship_stage(score)
@@ -264,46 +296,9 @@ async def _earlier_recap(conversation_id: str, earlier: list[dict], ago: float |
 
 
 async def _recent_messages(conversation_id: str) -> list[dict]:
-    from app.services.chat.message_utils import is_offering_received_notice
-    from app.services.memory.recording.chat_sources import interrupted_voice_reply
-
-    # Text replies are split into bubble rows (up to 4 per reply), so read
-    # enough rows for history_turns to fill its limit after merging them.
     rows = await db.message.find_many(
         where={"conversationId": conversation_id},
         order=[{"createdAt": "desc"}, {"id": "desc"}],
-        take=40,
+        take=80,
     )
-    messages = []
-    for row in reversed(rows):
-        metadata = row.metadata if isinstance(row.metadata, dict) else {}
-        if row.role not in {"user", "assistant"} or interrupted_voice_reply(row.role, metadata):
-            continue
-        if (metadata.get("component_card") or is_offering_received_notice(metadata)
-                or metadata.get("human_takeover") or metadata.get("memory_confirmation")):
-            continue  # activity cards are UI, not something either side said
-        content = (row.content or "").strip()
-        # Carry useful media context, never URLs, raw web pages, UI actions
-        # or text-chat prompt instructions into the call.
-        if row.role == "user":
-            attachments = metadata.get("attachments")
-            for item in (attachments[:4] if isinstance(attachments, list) else []):
-                if not isinstance(item, dict):
-                    continue
-                if item.get("kind") == "image" and item.get("vision_summary"):
-                    content += " [分享的图片：" + str(item["vision_summary"])[:140] + "]"
-                if item.get("kind") == "audio" and not content and item.get("transcription_text"):
-                    content = str(item["transcription_text"])
-            link = metadata.get("link_card")
-            if isinstance(link, dict) and link.get("title"):
-                content += " [分享的链接标题：" + str(link["title"])[:100] + "]"
-        if not content.strip():
-            continue
-        messages.append({
-            "id": getattr(row, "id", None),  # recap cache anchor
-            "role": row.role,
-            "content": content,
-            "createdAt": row.createdAt,
-            "channel": metadata.get("channel"),
-        })
-    return messages
+    return [item for row in reversed(rows) if (item := spoken_row(row)) is not None]

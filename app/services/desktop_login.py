@@ -31,8 +31,8 @@ _AVATARS = {key: prefix + key[-2:] for prefix, keys in (
 ) for key in keys}
 PAIR_SECONDS = 120
 DEVICE_SECONDS = 24 * 3600
-# A single deployment-local account digest. Never match a nickname, phone or
-# client-supplied role. While set, this also limits the scope of a public rollout.
+# Existing trials keep this key as a restriction on ordinary desktop accounts.
+# Its value must never grant access after an administrator is demoted.
 PILOT_KEY = "desktop:voice:pilot:v1"
 _RATE = """
 local n = redis.call('INCR', KEYS[1])
@@ -78,15 +78,27 @@ async def _target(user_id: str, conversation_id: str | None = None) -> dict | No
     return target
 
 
+async def admin_voice_target(uid: str, conversation_id: str) -> dict | None:
+    """Bind a phone call to the same live account/workspace tuple as desktop."""
+    target = await _target(uid, conversation_id)
+    if not target or target["owner_role"] != "admin":
+        return None
+    # Only the identity and lifecycle generations participate in revocation.
+    target.pop("agent_name", None)
+    return target
+
+
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
 
 
 async def desktop_allowed(client: Redis, uid: str, role: str) -> bool:
+    # role comes from the current SQL target or the authenticated phone's
+    # require_user dependency. Live administrative grants recheck SQL below.
     pilot = await client.get(PILOT_KEY)
-    if pilot is not None:
-        return isinstance(pilot, str) and pilot.isascii() and secrets.compare_digest(pilot, _digest(uid))
-    return role == "user" and await is_voice_call_enabled()
+    return bool(uid) and (
+        role == "admin" or (role == "user" and pilot is None and await is_voice_call_enabled())
+    )
 
 
 async def _require_access(client: Redis, uid: str, role: str) -> None:
@@ -148,7 +160,8 @@ async def desktop_session_active(user_id: str, desktop_id: str, conversation_id:
         return bool(grant.get("token_hash") and grant["device_id"] == desktop_id
                     and grant["target"]["conversation_id"] == conversation_id and _remaining(grant)
                     and await desktop_allowed(client, user_id, grant["target"]["owner_role"])
-                    and (not verify_owner or await _valid_owner(user_id, grant["target"])))
+                    and ((not verify_owner and grant["target"]["owner_role"] != "admin")
+                         or await _valid_owner(user_id, grant["target"])))
     except Exception:  # noqa: BLE001 - a failed authorization check must stop the active stream
         return False
 

@@ -125,28 +125,23 @@ async def client(redis, monkeypatch):
     database.sql.close()
 
 
-async def test_private_desktop_pilot_never_grants_admin_rights(client):
+@pytest.mark.parametrize("restriction", ["other", "self", "none", "malformed"])
+async def test_all_sql_admins_can_pair_but_device_remains_user_only(client, restriction):
     h = client
     uid = "admin" + h.uid
     pairing.is_voice_call_enabled.return_value = False
     key = pairing.PILOT_KEY
     scan, confirm, proof = await start(h)
-    assert (await h.get("active", headers=h.admin)).status_code == 403
-    assert (await h.post("inspect", json=scan, headers=h.admin)).status_code == 403
-    await h.redis.set(key, "无效名单", ex=60)
-    assert (await h.get("active", headers=h.admin)).status_code == 403
-    await h.redis.set(key, pairing._digest(uid), ex=60)
+    if restriction != "none":
+        value = {"self": pairing._digest(uid), "other": pairing._digest(h.uid),
+                 "malformed": "无效名单"}[restriction]
+        await h.redis.set(key, value, ex=60)
+    previous = await h.redis.get(key)
     assert (await h.get("active", headers=h.admin)).json() == {"active": False}
     assert (await h.get("active", headers=h.owner)).status_code == 403
     assert (await h.post("inspect", json=scan, headers=h.owner)).status_code == 403
     assert (await h.post("inspect", json=scan, headers=h.admin)).status_code == 200
-    await h.redis.delete(key)
-    assert (await h.post("approve", json=confirm, headers=h.admin)).status_code == 403
-    await h.redis.set(key, pairing._digest(uid), ex=60)
     assert (await h.post("approve", json=confirm, headers=h.admin)).status_code == 200
-    await h.redis.delete(key)
-    assert (await h.post("poll", json=proof)).status_code == 403
-    await h.redis.set(key, pairing._digest(uid), ex=60)
     device = (await h.post("poll", json=proof)).json()
     assert device["conversation_id"] == "c" + uid
     assert device["is_admin"] is True
@@ -159,13 +154,28 @@ async def test_private_desktop_pilot_never_grants_admin_rights(client):
     pairing.realname.chat_block_reason.assert_awaited_once_with(uid)
     pairing.chat_block.is_blocked.assert_awaited_once_with(uid, role="user")
     assert await pairing.desktop_session_active(uid, principal.desktop_id, "c"+uid, verify_owner=True)
-    await h.redis.delete(key)
-    assert not await pairing.desktop_session_active(uid, principal.desktop_id, "c"+uid)
-    assert (await h.post("ticket", headers=token)).status_code == 403
-    assert (await h.post("status", headers=token)).status_code == 403
     assert (await h.get("active", headers=h.admin)).json()["active"]
     assert (await h.post("revoke", headers=h.admin, json={"device_id": principal.desktop_id})).status_code == 200
-    assert (await h.get("active", headers=h.admin)).status_code == 403
+    assert (await h.get("active", headers=h.admin)).json() == {"active": False}
+    assert await h.redis.get(key) == previous
+
+
+async def test_ordinary_desktop_requires_global_switch_and_no_private_rollout(client):
+    h = client
+    await h.redis.set(pairing.PILOT_KEY, pairing._digest(h.uid), ex=60)
+    scan, _, _ = await start(h)
+    assert (await h.post("inspect", json=scan, headers=h.owner)).status_code == 403
+    await h.redis.delete(pairing.PILOT_KEY)
+    proof = await approve(h)
+    await h.redis.set(pairing.PILOT_KEY, "restricted", ex=60)
+    assert (await h.post("poll", json=proof)).status_code == 403
+    await h.redis.delete(pairing.PILOT_KEY)
+    device = (await h.post("poll", json=proof)).json()
+    token = bearer(device["device_token"])
+    await h.redis.set(pairing.PILOT_KEY, "restricted", ex=60)
+    assert (await h.post("ticket", headers=token)).status_code == 403
+    assert (await h.post("status", headers=token)).status_code == 403
+    assert (await h.get("active", headers=h.owner)).json()["active"]
 
 
 async def start(http, **options):
@@ -357,7 +367,14 @@ async def test_admin_downgrade_invalidates_status_even_while_in_pilot(client):
     await h.post("inspect", json=scan, headers=h.admin)
     await h.post("approve", json=confirmation, headers=h.admin)
     token = bearer((await h.post("poll", json=proof)).json()["device_token"])
+    grant = (await h.get("active", headers=h.admin)).json()
+    assert await pairing.desktop_session_active(uid, grant["device_id"], "c"+uid)
     h.sql.execute("UPDATE users SET role='user' WHERE id=?", (uid,))
+    assert not await pairing.desktop_session_active(uid, grant["device_id"], "c"+uid)
+    assert (await h.post("ticket", headers=token)).status_code == 401
+    assert (await h.get("active", headers=h.admin)).status_code == 403
+    fresh, _, _ = await start(h)
+    assert (await h.post("inspect", headers=h.admin, json=fresh)).status_code == 403
     response = await h.post("status", headers=token, json={})
     assert response.status_code == 401 and set(response.json()) == {"detail"}
 
@@ -381,14 +398,15 @@ async def test_revocation_while_status_is_loading_never_reports_a_stale_profile(
 async def test_scan_requires_phone_and_correct_code_no_secret_echo(client):
     h = client
     scan, confirm, proof = await start(h)
-    for headers in [{}, h.admin]:
+    for headers in [{}, bearer("invalid"), bearer(create_jwt("unregistered", "admin"))]:
         assert (await h.post("inspect", json=scan, headers=headers)).status_code in (401, 403)
     assert (await h.post("poll", json=scan)).status_code == 422
     assert (await h.post("ticket", headers=h.owner)).status_code == 401
     assert (await h.post("logout")).status_code == 401
     assert (await h.post("inspect", json=scan, headers=h.owner)).status_code == 200
     for action, body in [("inspect", scan), ("approve", confirm), ("deny", scan)]:
-        assert (await h.post(action, json=body, headers=h.other)).status_code == 409
+        for unrelated in (h.other, h.admin):
+            assert (await h.post(action, json=body, headers=unrelated)).status_code == 409
     assert (await h.post("approve", json={**confirm, "code": "000001" if confirm["code"] == "000000" else "000000"},
                          headers=h.owner)).status_code == 403
     for action in ["poll", "cancel"]:

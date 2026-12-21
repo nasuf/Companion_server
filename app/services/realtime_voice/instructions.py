@@ -191,7 +191,9 @@ def format_turn_memories(lines: list[str], *, limit: int = 10, char_budget: int 
     )
 
 
-def history_turns(messages: list[dict], *, limit: int = 8, char_limit: int = 300) -> list[dict[str, str]]:
+def history_turns(
+    messages: list[dict], *, limit: int = 8, char_limit: int = 300, channels: list[str] | None = None,
+) -> list[dict[str, str]]:
     """Recent dialogue as alternating turns.
 
     Text chat stores one reply as several bubble rows; consecutive rows of a
@@ -201,6 +203,7 @@ def history_turns(messages: list[dict], *, limit: int = 8, char_limit: int = 300
     """
     turns: list[dict[str, str]] = []
     said: set[str] = set()
+    sources = []
     for message in messages:
         role = message.get("role")
         if role not in {"user", "assistant"}:
@@ -212,10 +215,12 @@ def history_turns(messages: list[dict], *, limit: int = 8, char_limit: int = 300
             if key in said:
                 continue
             said.add(key)
-        if turns and turns[-1]["role"] == role:
+        source = message.get("channel") or "text"
+        if turns and turns[-1]["role"] == role and sources[-1] == source:
             turns[-1]["text"] = f"{turns[-1]['text']} {text}"
         else:
             turns.append({"role": role, "text": text})
+            sources.append(source)
     # A correction or the actual question often comes *after* several bubbles.
     # Keep the opening referent and give most space to the newest words.
     def clip_turn(text: str) -> str:
@@ -224,6 +229,8 @@ def history_turns(messages: list[dict], *, limit: int = 8, char_limit: int = 300
         start = char_limit // 3
         return text[:start] + "…" + text[-(char_limit - start - 1):]
 
+    if channels is not None:
+        channels.extend(sources[-limit:])
     return [{"role": t["role"], "text": clip_turn(t["text"])} for t in turns[-limit:]]
 
 

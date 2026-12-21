@@ -57,3 +57,33 @@ def test_admin_toggles_voice_without_touching_offline_flags(api_client, auth_hea
     # 只改线下开关时，语音开关保持原值。
     r = api_client.put('/admin-api/offline-settings', headers=admin, json={'gift_enabled': True})
     assert r.json()['voice_call_enabled'] is True and row.offlineGiftEnabled is True
+
+
+async def test_features_use_live_sql_role_even_with_stale_claims(gate_db, mock_current_accounts, auth_header):
+    from fastapi import FastAPI
+    from httpx import ASGITransport, AsyncClient
+
+    from app.api.public.chat import router
+
+    app = FastAPI()
+    app.include_router(router)
+    _, switch = gate_db
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+        endpoint = "/chat/features"
+        promoted = auth_header("admin", role="user")
+        admin = await c.get(endpoint, headers=promoted)
+        assert admin.json() == {"voice_call_enabled": True}
+        assert admin.headers["Cache-Control"] == "no-store"
+        switch.find_unique.assert_not_awaited()
+        assert (await c.get(endpoint, headers=auth_header("user", role="admin"))).json() == {
+            "voice_call_enabled": False,
+        }
+        mock_current_accounts["admin"].role = "user"
+        assert (await c.get(endpoint, headers=auth_header("admin", role="admin"))).json() == {
+            "voice_call_enabled": False,
+        }
+        mock_current_accounts["admin"].status = "archived"
+        mock_current_accounts["admin"].role = "admin"
+        assert (await c.get(endpoint, headers=promoted)).status_code == 401
+        assert (await c.get(endpoint, headers={"Authorization":"Bearer invalid"})).status_code == 401
+    switch.upsert.assert_not_awaited()

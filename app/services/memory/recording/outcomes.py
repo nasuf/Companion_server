@@ -1,6 +1,9 @@
 """Explicit observations of memory processing, never retry receipts."""
 
-from dataclasses import dataclass
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Literal
 
 
@@ -27,3 +30,39 @@ class MemoryProgressError(RuntimeError):
     def __init__(self, reason: str):
         self.reason = reason
         super().__init__(reason)
+
+
+@dataclass
+class CheckpointAttempt:
+    """In-process observations shared only by the two sides of this checkpoint."""
+    # Trusted SQL identities bound at call start, never part of a diagnostic.
+    conversation_generation: str | None = field(default=None, repr=False)
+    agent_id: str | None = field(default=None, repr=False)
+    skipped: int = 0
+    disabled: bool = False
+    permanent: bool = False
+    round_limit: bool = False
+
+
+_attempt: ContextVar[CheckpointAttempt | None] = ContextVar("memory_checkpoint", default=None)
+
+
+@contextmanager
+def observe_checkpoint(*, conversation_generation: str | None = None,
+                       agent_id: str | None = None) -> Iterator[CheckpointAttempt]:
+    attempt = CheckpointAttempt(conversation_generation=conversation_generation, agent_id=agent_id)
+    token = _attempt.set(attempt)
+    try:
+        yield attempt
+    finally:
+        _attempt.reset(token)
+
+
+def active_checkpoint() -> CheckpointAttempt | None:
+    return _attempt.get()
+
+
+def checkpoint_matches(generation: str | None, agent_id: str | None) -> bool:
+    attempt = active_checkpoint()
+    return (attempt is None or attempt.conversation_generation is None
+            or (attempt.conversation_generation == generation and attempt.agent_id == agent_id))

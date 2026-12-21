@@ -1,5 +1,6 @@
 import json
 from collections.abc import AsyncGenerator
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from prisma import Json
@@ -30,12 +31,14 @@ router = APIRouter(prefix="/chat", tags=["chat"])
 
 
 @router.get("/features")
-async def chat_features(response: Response, _: dict = Depends(require_user)) -> dict:
-    """聊天界面的功能开关。语音通话 iOS 与安卓同时生效，读不到按关闭处理。"""
+async def chat_features(response: Response, user: Annotated[dict, Depends(require_user)]) -> dict:
+    """Return effective eligibility. require_user refreshes the role from SQL on every read."""
     from app.services.realtime_voice.feature_gate import is_voice_call_enabled
 
     response.headers["Cache-Control"] = "no-store"
-    return {"voice_call_enabled": await is_voice_call_enabled()}
+    role = user.get("role")
+    enabled = role == "admin" or (role == "user" and await is_voice_call_enabled())
+    return {"voice_call_enabled": enabled}
 
 
 async def _empty_stream() -> AsyncGenerator[dict, None]:

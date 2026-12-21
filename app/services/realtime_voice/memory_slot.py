@@ -123,6 +123,12 @@ class MemorySlot:
         self._entries = fresh + [e for e in self._entries if e.key not in keys]
         return self._render(turn)
 
+    def suppress(self, blocked) -> int:
+        before = len(self._entries)
+        self._entries = [e for e in self._entries if not blocked(e.line)]
+        self._render(self._turn)
+        return before - len(self._entries)
+
     def expire(self, turn: int) -> bool:
         """Drop entries not hit recently. True when the block text changed."""
         return self._render(turn)

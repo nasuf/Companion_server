@@ -4,7 +4,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -93,7 +93,7 @@ async def test_revoked_before_handshake_never_fetches_context(tickets, monkeypat
 async def test_desktop_uses_agent_voice_and_rechecks_access_before_ready(monkeypatch, still_authorized):
     from app.services.realtime_voice import call_stats
     from app.services.speech_output.voices import AgentTtsSettings
-    from tests.test_realtime_voice import _FakeVoiceSocket, _endpoint_fixtures
+    from tests.test_realtime_voice import _endpoint_fixtures, _FakeVoiceSocket
 
     agent = SimpleNamespace(id="agent-1", userId="user-1", status="active")
     conv = SimpleNamespace(id="room", agent=agent, userId="user-1", isDeleted=False, workspaceId="w")
@@ -161,8 +161,11 @@ async def test_revocation_cancels_both_live_audio_pumps(monkeypatch, state):
     monkeypatch.setattr(desktop_login, "desktop_session_active", check)
     monkeypatch.setattr(voice, "_DESKTOP_CHECK_SECONDS", 0.001)
     socket = SimpleNamespace(receive=read, send_json=send)
-    bridge = SimpleNamespace(provider_stalled=asyncio.Event())
+    bridge = SimpleNamespace(provider_stalled=asyncio.Event(), begin_close=Mock(),
+                             aclose=AsyncMock(), sync_dialogue=AsyncMock())
     await asyncio.wait_for(voice._run_pumps(websocket=socket, sock=provider(), bridge=bridge,
                                             conversation_id="room", token="lease", desktop=grant), 1)
     assert sent == [{"type": "error", "code": "desktop_authorization_ended"}]
+    bridge.begin_close.assert_called_once()
+    bridge.aclose.assert_awaited_once()
     assert check.await_count == {"expired": 0, "owner_changed": 10}.get(state, 1)

@@ -1,7 +1,18 @@
 """VOICE01.01: per-call diagnostics counters and summary (no transcript text)."""
-import pytest
+import asyncio
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
+import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+
+from app.api.admin import realtime_calls as admin
+from app.services.realtime_voice import call_stats as cs
 from app.services.realtime_voice.call_stats import CallStats, percentiles
+from tests import test_service_health_postgres
 
 
 def test_percentiles_use_nearest_rank_and_report_none_when_empty():
@@ -51,18 +62,16 @@ def test_metrics_never_collected_report_none_not_zero():
 
 
 def test_samples_are_bounded():
-    from app.services.realtime_voice import call_stats as cs
-
     s = CallStats()
     for i in range(cs._MAX_SAMPLES + 50):
         s.retrieval(0.01)
+        s.retrieval_result(candidates=2, selected=1)
+    assert len(s.candidates) == len(s.selected) == cs._MAX_SAMPLES
     assert len(s.retrieval_ms) == cs._MAX_SAMPLES
 
 
 # ── 落库与基线: 真 PG ─────────────────────────────────────────────────
-from datetime import UTC, datetime, timedelta  # noqa: E402
-
-from tests.test_service_health_postgres import world  # noqa: E402,F401
+world = test_service_health_postgres.world
 
 
 @pytest.fixture
@@ -76,8 +85,6 @@ async def calls_db(world, monkeypatch):
 
 
 async def _store(database, user, conv, space, *, first_audio, retrieval, started=None, platform="ios"):
-    from app.services.realtime_voice import call_stats as cs
-
     s = CallStats(platform=platform, model="qwen-omni")
     if started:
         s.started_at = started
@@ -94,8 +101,6 @@ async def _store(database, user, conv, space, *, first_audio, retrieval, started
 
 
 async def test_calls_are_stored_and_merged_into_a_baseline(calls_db):
-    from app.services.realtime_voice import call_stats as cs
-
     database, conv, space, user = calls_db
     await _store(database, user, conv, space, first_audio=[400, 600], retrieval=[300])
     await _store(database, user, conv, space, first_audio=[800], retrieval=[500, 900], platform="android")
@@ -119,23 +124,200 @@ async def test_calls_are_stored_and_merged_into_a_baseline(calls_db):
 
 
 async def test_a_failed_insert_never_breaks_the_hang_up(monkeypatch, caplog):
-    from types import SimpleNamespace
-    from unittest.mock import AsyncMock
-
-    from app.services.realtime_voice import call_stats as cs
-
     monkeypatch.setattr("app.db.db", SimpleNamespace(execute_raw=AsyncMock(side_effect=RuntimeError("db down"))))
     await cs.persist(CallStats(), {}, user_id="u", workspace_id=None, conversation_id="c", agent_id="a")
     assert "call stats not stored" in caplog.text
 
 
 async def test_admin_baseline_endpoint_passes_filters(monkeypatch):
-    from unittest.mock import AsyncMock
-
-    from app.api.admin import realtime_calls as admin
-    from app.services.realtime_voice import call_stats as cs
-
     fake = AsyncMock(return_value={"calls": []})
     monkeypatch.setattr(cs, "baseline", fake)
     assert await admin.call_baseline(user_id="u", days=30, limit=20, _={}) == {"calls": []}
     fake.assert_awaited_once_with(user_id="u", days=30, limit=20)
+
+
+def _summary(stats):
+    return stats.summary(turns=2, speech_turns=3, echo_dropped=1, memory_skipped=1, mic=None, usage=None)
+
+
+def test_continuity_collection_has_closed_keys_and_distinguishes_zero():
+    stats = CallStats()
+    assert _summary(stats)["continuity"] is None
+    stats.ensure_continuity()
+    stats.continuity("unknown-payload")
+    for invalid in (-1, True, "account info", 1.5):
+        stats.continuity("history_text", invalid)
+    stats.continuity("history_voice", 2)
+    stats.continuity("final_received")
+    stats.continuity("final_saved")
+    stats.continuity("final_drained")
+    stats.continuity("corrections")
+    stats.continuity("stale_suppressed", 4)
+    stats.continuity("echo_rejected")
+    stats.extraction_done()
+    stats.continuity("history_voice", 999)
+    snapshot = _summary(stats)["continuity"]
+    assert snapshot["history_text"] == snapshot["extraction_started"] == 0
+    assert snapshot["history_voice"] == 2 and snapshot["final_drained"] == 1
+    assert snapshot["corrections"] == snapshot["echo_rejected"] == 1
+    assert snapshot["stale_suppressed"] == 4 and snapshot["extraction_ms"] is None
+    assert "unknown-payload" not in json.dumps(snapshot)
+
+
+@pytest.mark.parametrize("events, expected", [
+    ([], "not_run"),
+    (["started"], "incomplete"),
+    (["started", "ok"], "completed"),
+    (["started", "failed"], "failed"),
+    (["started", "failed", "disabled"], "disabled"),
+    (["started", "failed", "retries", "started", "failed", "exhausted"], "exhausted"),
+    (["started", "failed", "retries", "started", "ok"], "retried"),
+])
+def test_extraction_outcomes_do_not_infer_completion_from_the_hang_up(events, expected):
+    stats = CallStats()
+    stats.ensure_continuity()
+    for event in events:
+        stats.continuity("extraction_" + event)
+    ended = datetime.now(UTC)
+    snapshot = _summary(stats)["continuity"]
+    assert cs._continuity(snapshot, ended, ended)["extraction_state"] == "pending"
+    assert cs._continuity(snapshot, ended.replace(tzinfo=None),
+                          ended + timedelta(minutes=15))["extraction_state"] == "unconfirmed"
+    stats.extraction_done()
+    observed = cs._continuity(_summary(stats)["continuity"], ended, ended)
+    assert observed["extraction_state"] == expected
+    if observed["extraction_ms"]:
+        assert observed["extraction_ms"]["n"] == events.count("failed") + events.count("ok")
+
+
+@pytest.mark.parametrize("platform", ["desktop", "windows", "macos"])
+async def test_late_extraction_receipt_is_scoped_idempotent_and_preserves_call_stats(calls_db, platform):
+    database, conv, space, user = calls_db
+    other = CallStats(platform="unknown", started_at=datetime.now(UTC)-timedelta(minutes=1))
+    other.ensure_continuity()
+    s = CallStats(platform=platform, model="synthetic")
+    s.reply_note(2)
+    s.continuity("sync_media")
+    s.continuity("extraction_started")
+    for stats in (other, s):
+        await cs.persist(stats, _summary(stats), user_id=user, workspace_id=space,
+                         conversation_id=conv, agent_id="agent")
+    before = await cs.baseline(user_id=user)
+    assert before["calls"][0]["continuity"]["extraction_state"] == "pending"
+    s.continuity("extraction_noise", 2)
+    s.continuity("extraction_ok")
+    from app.services.runtime.tasks import pending_background_tasks
+
+    prior = set(pending_background_tasks())
+    s.extraction_done()
+    s.extraction_done()
+    added = set(pending_background_tasks()) - prior
+    assert len(added) == 1
+    await asyncio.gather(*added)
+    result = await cs.baseline(user_id=user)
+    newest, untouched = result["calls"]
+    assert newest["platform"] == platform and newest["injection"]["replies_with_memories"] == 1
+    assert newest["continuity"]["extraction_state"] == "completed"
+    assert newest["continuity"]["extraction_noise"] == 2 and newest["continuity"]["sync_media"] == 1
+    assert result["baseline"]["injected"]["n"] == 1
+    assert untouched["continuity"]["extraction_state"] == "pending"
+    assert not (await cs.baseline(user_id="different"))["calls"]
+    await database.execute_raw("DELETE FROM realtime_call_sessions WHERE id=$1", newest["id"])
+    await cs._update_receipt(newest["id"], s._snapshot())
+    assert (await cs.baseline(user_id=user))["call_count"] == 1
+
+
+async def test_worker_finishing_during_insert_is_not_lost(monkeypatch):
+    stats = CallStats()
+    stats.ensure_continuity()
+
+    async def execute(statement, *_):
+        if "INSERT" in statement:
+            stats.continuity("extraction_started")
+            stats.continuity("extraction_ok")
+            stats.extraction_done()
+
+    db = SimpleNamespace(execute_raw=AsyncMock(side_effect=execute))
+    monkeypatch.setattr("app.db.db", db)
+    await cs.persist(stats, _summary(stats), user_id="u", workspace_id=None, conversation_id="c", agent_id="a")
+    insert, update = db.execute_raw.await_args_list
+    assert insert.args[1] == update.args[1]
+    assert json.loads(update.args[2])["extraction_finished"] is True
+    assert json.loads(update.args[2])["extraction_ok"] == 1
+
+
+async def test_failed_receipt_leaks_no_error_content(monkeypatch, caplog):
+    db = SimpleNamespace(execute_raw=AsyncMock(side_effect=RuntimeError("SECRET")))
+    monkeypatch.setattr("app.db.db", db)
+    await cs._update_receipt("u", {})
+    assert "extraction metrics not updated" in caplog.text and "SECRET" not in caplog.text
+
+
+async def test_admin_read_is_bounded_and_filters_unexpected_nested_data(monkeypatch):
+    s = CallStats()
+    s.ensure_continuity()
+    stats = _summary(s)
+    stats["continuity"]["injected_content"] = "SECRET"
+    stats["injection"]["content"] = "SECRET"
+    stats["samples"]["injected"] = [7] * 1000
+    stats["samples"]["first_audio_ms"] = ["SECRET", None, -1, False]
+    stats["first_audio_ms"] = {"p50": 1, "p90": 2, "max": 3, "n": 4, "note": "SECRET"}
+    now = datetime.now(UTC)
+    row = {"id": "i", "started_at": now, "ended_at": now, "duration_s": 4, "platform": "macos", "model": "m", "stats": stats}
+    old = dict(row, id="ii", stats={"continuity": {"extraction_finished": True, "invalid": "SECRET"}})
+    db = SimpleNamespace(query_raw=AsyncMock(return_value=[row,old,row,row]))
+    monkeypatch.setattr("app.db.db", db)
+    monkeypatch.setattr(cs, "_MAX_CALLS", 3)
+    out = await cs.baseline()
+    assert out["call_count"] == 3 and out["call_limit_reached"]
+    assert out["baseline"]["injected"]["n"] == 12 and out["baseline"]["first_audio_ms"] is None
+    assert out["calls"][1]["continuity"] is None
+    assert out["calls"][0]["continuity"]["history_voice"] == 0
+    assert "SECRET" not in json.dumps(out)
+
+
+async def test_http_endpoint_requires_current_admin_role_and_strict_query_bounds(
+    monkeypatch, mock_current_accounts, auth_header,
+):
+    app = FastAPI()
+    app.include_router(admin.router)
+    query = AsyncMock(return_value={"calls":[]})
+    monkeypatch.setattr(cs, "baseline", query)
+    path = "/admin-api/realtime-calls/baseline"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(path)).status_code == 401
+        # An old admin claim must fail when the database role is ordinary.
+        assert (await client.get(path, headers=auth_header("user", "admin"))).status_code == 403
+        headers = auth_header("admin", "admin")
+        for params in ({"days": 91}, {"limit": 201}, {"days": 0}, {"user_id":"x"*201}):
+            assert (await client.get(path, params=params, headers=headers)).status_code == 422
+        query.assert_not_awaited()
+        response = await client.get(path, params={"user_id":"owner","days":7,"limit":10}, headers=headers)
+        assert response.status_code == 200
+        query.assert_awaited_once_with(user_id="owner", days=7, limit=10)
+
+
+async def test_actual_hangup_worker_completes_after_snapshot(monkeypatch, calls_db):
+    from app.services.realtime_voice import persist
+    from app.services.runtime.tasks import pending_background_tasks
+
+    _database, conv, space, user = calls_db
+    s = CallStats()
+    s.ensure_continuity()
+    output = persist.CallMemoryBuffer(user_id=user, workspace_id=space, conversation_id=conv, agent_id="a")
+    output.stats = s
+    output.record("non-public-id", user=True)
+    monkeypatch.setattr(persist, "_FINAL_RETRY_DELAYS_S", (0,))
+    monkeypatch.setattr(persist, "_run_extraction", AsyncMock(side_effect=[False, True]))
+    await cs.persist(s, _summary(s), user_id=user, workspace_id=space, conversation_id=conv, agent_id="a")
+    prior = set(pending_background_tasks())
+    output.finish()
+    # The serial extraction consumer schedules one independent receipt update.
+    for _ in range(2):
+        await asyncio.gather(*(set(pending_background_tasks()) - prior))
+    payload = await cs.baseline(user_id=user)
+    assert "non-public-id" not in json.dumps(payload)
+    counters = payload["calls"][0]["continuity"]
+    assert counters["extraction_state"] == "retried"
+    assert counters["extraction_retries"] == counters["extraction_ok"] == counters["extraction_failed"] == 1
+    assert counters["extraction_started"] == counters["extraction_ms"]["n"] == 2

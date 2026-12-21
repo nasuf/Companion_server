@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from app.config import settings
 
 from app.services.chat.message_utils import _parse_message_created_at
+from app.services.chat.live_dialogue import display_line, recent_reference, resume_reference
 from app.services.memory.retrieval.context_selector import ClassifiedMemory, format_memory_time
 from app.services.prompting.store import (
     PromptDisabledError,
@@ -1547,7 +1548,7 @@ def _coalesce_bubbles(messages: list[dict]) -> list[dict]:
     merged: list[dict] = []
     last_ts: datetime | None = None
     for msg in messages:
-        content = str(msg.get("content", "") or "")
+        content = display_line(msg)
         ts = _parse_message_created_at(msg.get("createdAt"))
         if merged and merged[-1]["role"] == msg.get("role"):
             if content:
@@ -1689,14 +1690,24 @@ def build_chat_messages(
     ]
     token_counts = [estimate_tokens(text) for text in rendered]
     start = _select_history_window(coalesced, token_budget, token_counts)
+    reference = resume_reference(messages, window) if drop_older_than_seconds else ""
+    if start > 0:
+        reference = recent_reference(window, " ".join(rendered[start:])) or reference
+    if reference:
+        size = estimate_tokens(reference)
+        if size > token_budget // 4:
+            reference = ""
+        else:
+            start = _select_history_window(coalesced, token_budget - size, token_counts)
     if metrics is not None:
         # The last row is the current turn: report only the history around it.
         history = slice(start, len(coalesced) - 1 if coalesced else 0)
         metrics.update({
             "token_budget": token_budget,
             "injected_rounds": sum(m["role"] == "user" for m in coalesced[history]),
-            "injected_lines": len(coalesced[history]),
-            "injected_tokens_estimate": sum(token_counts[history]),
+            "injected_lines": len(coalesced[history]) + int(bool(reference)),
+            "continuity_reference": bool(reference),
+            "injected_tokens_estimate": sum(token_counts[history]) + (estimate_tokens(reference) if reference else 0),
             "truncated": start > 0,
             "dropped_by_gap": len(messages) - len(window),
             "token_basis": "context_selector heuristic; not provider billable tokens",
@@ -1704,6 +1715,8 @@ def build_chat_messages(
 
     lead, turn = split_system_prompt(system_prompt)
     result: list[dict] = [{"role": "system", "content": lead}]
+    if reference:
+        result.append({"role": "user", "content": reference})
     result.extend(
         {"role": msg["role"], "content": text}
         for msg, text in zip(coalesced[start:], rendered[start:])

@@ -26,13 +26,19 @@ from array import array
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 
+from app.services.chat.live_dialogue import LiveDialogue, clip_dialogue
 from app.services.realtime_voice.billing import split_usage
 from app.services.realtime_voice.call_stats import CallStats
-from app.services.realtime_voice.instructions import format_turn_memories, is_small_talk, spoken_key
+from app.services.realtime_voice.dialogue_sync import DialogueSync, spoken_row
+from app.services.realtime_voice.instructions import (
+    format_turn_memories,
+    is_small_talk,
+    spoken_key,
+)
 from app.services.realtime_voice.memory_slot import MemorySlot
-from app.services.speech_output.client import apply_volume
 from app.services.realtime_voice.protocol import (
     SAMPLE_RATE,
     append_audio_event,
@@ -46,6 +52,8 @@ from app.services.realtime_voice.protocol import (
     response_create_event,
     system_note_event,
 )
+from app.services.speech_output.client import apply_volume
+from app.services.time_domain.timestamps import parse_time
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +102,9 @@ _SEGMENT_MAX_S = 60.0
 # When the next segment is already final, limit how long a missing previous
 # ASR result can hold it. Preserve VAD order even when ASR finishes out of order.
 _ASR_REORDER_GRACE_S = 0.35
+# One deadline for the whole close, including any write that began in a pump.
+_DRAIN_TIMEOUT_S = 1.2
+_FINAL_EVENT = "conversation.item.input_audio_transcription.completed"
 # Explicit interruptions, always recognised even on live ASR.
 _STOP_WORDS = frozenset({
     "等等", "等一下", "等下", "等会", "等会儿", "停", "停一下", "停停", "打住", "别说了",
@@ -154,17 +165,31 @@ class _Segment:
     """One stretch of microphone speech found by server VAD."""
 
     __slots__ = (
-        "item_id", "mid_reply", "surfaced", "live", "query", "prefetch", "done", "stopped_at", "final",
+        "arrived",
+        "done",
+        "echo_key",
+        "final",
+        "item_id",
+        "live",
+        "mid_reply",
+        "prefetch",
+        "query",
+        "stopped_at",
+        "surfaced",
     )
 
     def __init__(self, item_id: str | None, *, held: bool, mid_reply: bool = False) -> None:
         self.item_id = item_id
+        self.arrived = time.monotonic()
         # Started while the agent was playing (not just in the tail after it).
         self.mid_reply = mid_reply
         # The client was told (speech.started) and has stopped playback. Held
         # segments (started while the agent was audible) wait for their live
         # transcript: they may be the agent's own voice in the microphone.
         self.surfaced = not held
+        # None for ordinary speech. A live interruption may already have
+        # cleared the audio history by the time we receive the final ASR.
+        self.echo_key: str | None = "" if held else None
         self.live = ""
         # Text the memory retrieval for this segment was started with.
         self.query = ""
@@ -202,7 +227,10 @@ class VoiceBridge:
         record_usage: RecordUsage | None = None,
         earlier_replies: list[str] | None = None,
         stats: CallStats | None = None,
+        sync: DialogueSync | None = None,
     ) -> None:
+        self._sync = sync
+        self._focus = sync.focus if sync else LiveDialogue()
         self._send_provider = send_provider
         self._send_client = send_client
         self._retrieve_memories = retrieve_memories
@@ -240,6 +268,13 @@ class VoiceBridge:
 
         self._lock = asyncio.Lock()
         self._closed = False
+        self._ended_at: float | None = None
+        self._drain_task: asyncio.Task[None] | None = None
+        # Only one pump holds the bridge lock at a time. Its DB operation
+        # survives pump cancellation, but never runs past the drain deadline.
+        self._writer: asyncio.Task[str | None] | None = None
+        self._waiting_finals: dict[int, dict] = {}
+        self._accepted: deque[tuple[str, float]] = deque()
 
         # Transcript tracking: speech segments by provider item id
         self._segments: dict[str, _Segment] = {}
@@ -334,6 +369,71 @@ class VoiceBridge:
     # Public entry points (all acquire lock)
     # ------------------------------------------------------------------
 
+    async def sync_dialogue(self, *, force: bool = False) -> None:
+        """Passive input only. Text chat still owns its reply and side effects."""
+        sync = self._sync
+        if sync is None or self._closed or self._responding or self._tool_running:
+            return
+        async with sync.guard:
+            page = await sync.poll(self.stats, force=force)
+            if not page:
+                return
+            async with self._lock:
+                if self._closed or self._responding or self._user_speaking() or self._tool_running:
+                    return
+                await self._apply_page(sync,page)
+
+    async def _apply_page(self, sync: DialogueSync, page: list[dict]) -> None:
+        for row in page:
+            if self._closed:
+                return
+            if row["id"] not in sync.seen:
+                await self._send_chat_row(sync, row)
+            sync.accepted(row)
+        if page and len(page) < 24:
+            stamp = max(sync.since, sync.cursor[0] - timedelta(seconds=2))
+            sync.cursor = (stamp, "")
+
+    async def _send_chat_row(self, sync: DialogueSync, source: dict) -> None:
+        row = spoken_row(source)
+        if row is None:
+            self.stats.continuity("sync_skipped")
+            return
+        stamp = parse_time(row["createdAt"])
+        earlier = self._focus.latest_at and stamp < self._focus.latest_at
+        label = "【先前聊天消息，早于当前发言】" if earlier else "【聊天消息】"
+        text = clip_dialogue(row["content"], 640)
+        sync.sequence += 1
+        event = history_item_event(item_id=f"chat_{sync.sequence}", role=row["role"], text=label + text)
+        try:
+            await self._send_provider(event)
+        except Exception:
+            self.stats.continuity("sync_failed")
+            raise
+        meta = source["metadata"]
+        media = isinstance(meta,dict) and (meta.get("attachments") or meta.get("link_card"))
+        self.stats.continuity("sync_media" if media else "sync_text")
+        self._observe(row["role"], row.get("evidence_text", text), channel="text", at=stamp)
+        if not earlier:
+            self._last_assistant_text = text[-180:]
+
+    def _observe(self, role: str, text: str, *, channel: str, at=None) -> None:
+        if self._focus.observe(role, text, channel=channel, at=at):
+            self.stats.continuity("corrections")
+        if self._slot and self._focus.changes and not self._focus.historical:
+            removed = self._slot.suppress(self._focus.blocks)
+            if removed:
+                self.stats.continuity("stale_suppressed", removed)
+
+    def _filtered(self, result: MemoryResult | None) -> MemoryResult | None:
+        if not result or not self._focus.changes:
+            return result
+        fresh = [entry for entry in result.entries
+                 if not self._focus.blocks(entry.get("raw") or entry["line"])]
+        if len(fresh) != len(result.entries):
+            self.stats.continuity("stale_suppressed", len(result.entries) - len(fresh))
+        return MemoryResult(fresh, result.candidate_ids)
+
     async def feed_audio(self, pcm: bytes) -> None:
         """Forward raw PCM from client to provider."""
         async with self._lock:
@@ -346,21 +446,99 @@ class VoiceBridge:
 
     async def feed_provider_event(self, event: dict) -> None:
         """Handle an event from the DashScope realtime session."""
-        async with self._lock:
-            await self._feed_provider_event(event)
-
-    async def aclose(self) -> None:
-        """Clean up on call end."""
+        if not self._closed and isinstance(event, dict) and event.get("type") == _FINAL_EVENT:
+            # A final can arrive while a client write owns the lock. Remember
+            # it before the first suspension so close can still classify it.
+            self._waiting_finals[id(event)] = event
         async with self._lock:
             if self._closed:
                 return
-            self._closed = True
-            for task in (self._reply_task, self._tool_task, self._tool_search, self._prefetch_task,
-                         *(segment.prefetch for segment in self._segments.values()), *self._watchdogs):
-                if task is not None and not task.done():
-                    task.cancel()
-            await self._settle_playback()
-            self._pending_playback.clear()  # hung up before the tail was played
+            self._waiting_finals.pop(id(event), None)
+            await self._feed_provider_event(event)
+
+    def begin_close(self) -> None:
+        """Freeze the audible boundary before provider/socket cleanup."""
+        if self._closed:
+            return
+        self._closed = True
+        self._ended_at = time.monotonic()
+        for task in (self._reply_task, self._tool_task, self._tool_search, self._prefetch_task,
+                     *(segment.prefetch for segment in self._segments.values()), *self._watchdogs):
+            if task is not None and not task.done():
+                task.cancel()
+
+    @property
+    def awaiting_final(self) -> bool:
+        return any(s.final is None for s in self._segments.values())
+
+    def capture_close_final(self, event: dict) -> bool:
+        """Provider pump only, after disconnect. Never add a new segment."""
+        segment = self._segment_for(event)
+        if segment is not None and segment.final is None:
+            if event.get("type") == _FINAL_EVENT:
+                text = event.get("transcript")
+                segment.final = (text.strip() if isinstance(text, str) else "", True)
+            elif event.get("type") == "conversation.item.input_audio_transcription.failed":
+                segment.final = ("", False)
+        return self.awaiting_final
+
+    async def aclose(self) -> None:
+        """Persist accepted turns once. Never synthesize a reply during close."""
+        self.begin_close()
+        # The endpoint also closes in its outer finally. Both callers join
+        # the same bounded drain, even if a waiter was itself cancelled.
+        if self._drain_task is None:
+            self._drain_task = asyncio.create_task(self._drain_transcripts())
+        await asyncio.shield(self._drain_task)
+
+    async def _drain_transcripts(self) -> None:
+        try:
+            async with asyncio.timeout(_DRAIN_TIMEOUT_S):
+                async with self._lock:
+                    self._queue_close_finals()
+                    if self._writer is not None:
+                        await asyncio.shield(self._writer)
+                    await self._settle_playback()
+                    while self._accepted:
+                        await self._persist(*self._accepted.popleft(), user=True)
+        except TimeoutError:
+            self.stats.continuity("drain_timeout")
+            logger.warning("[realtime-voice] transcript drain deadline reached")
+        finally:
+            if self._writer is not None and not self._writer.done():
+                self._writer.cancel()
+                await asyncio.wait({self._writer}, timeout=0.05)
+            if self._accepted:
+                self.stats.continuity("final_failed", len(self._accepted))
+            self._accepted.clear()
+            self._segments.clear()
+            self._waiting_finals.clear()
+            self._pending_playback.clear()
+
+    def _queue_close_finals(self) -> None:
+        """Skip missing ASR slots instead of letting them hide later finals."""
+        queued = list(self._segments.values())
+        seen = set(self._finished)
+        for event in self._waiting_finals.values():
+            item = event.get("item_id")
+            if isinstance(item, str) and item in seen:
+                continue
+            segment = self._segment_for(event)
+            if segment is None:
+                segment = self._unannounced_segment(event)
+                queued.append(segment)
+            if segment.item_id:
+                seen.add(segment.item_id)
+            if segment.final is None:
+                text = event.get("transcript")
+                segment.final = (text.strip() if isinstance(text, str) else "", True)
+        for segment in queued:
+            if not segment.final or not segment.final[1]:
+                continue  # Neither ASR drafts nor failed segments are evidence.
+            text = segment.final[0]
+            if self._accept_segment(segment, text, confirmed=True) and segment.mid_reply:
+                self._pending_playback.clear()  # Never promote a cut tail.
+            segment.done = True
 
     @property
     def message_ids(self) -> list[str]:
@@ -454,7 +632,7 @@ class VoiceBridge:
         if kind == "input_audio_buffer.speech_stopped":
             await self._on_speech_stopped(event)
             return
-        if kind == "conversation.item.input_audio_transcription.completed":
+        if kind == _FINAL_EVENT:
             await self._on_user_transcript(event)
             return
         if kind == "conversation.item.input_audio_transcription.failed":
@@ -557,6 +735,24 @@ class VoiceBridge:
         pending = "".join(p.text for p in self._pending_playback)
         return last + spoken_key(pending + "".join(self._assistant_parts))
 
+    def _echo_reference(self, segment: _Segment) -> str:
+        """Pin the audible text before cancellation clears its buffers."""
+        if segment.surfaced:
+            return segment.echo_key or ""
+        if segment.mid_reply:
+            current = self._agent_key()
+        else:
+            current = (spoken_key(self._pending_playback[-1].text) if self._pending_playback
+                       else self._recent_replies[-1] if self._recent_replies else "")
+        return current or segment.echo_key or ""
+
+    def _unannounced_segment(self, event: dict) -> _Segment:
+        # Some providers send a final without VAD. A verbatim match while
+        # audio is playing must still be checked for speaker leakage.
+        playing, tail = self._agent_state(self._ended_at)
+        item = event.get("item_id")
+        return _Segment(item if isinstance(item, str) else None, held=playing or tail, mid_reply=playing)
+
     # ------------------------------------------------------------------
     # User speech: barge-in, echo and backchannel filtering
     # ------------------------------------------------------------------
@@ -574,6 +770,8 @@ class VoiceBridge:
             return
         playing, in_tail = self._agent_state(self._speech_time(event))
         segment = _Segment(item_id, held=playing or in_tail, mid_reply=playing)
+        if not segment.surfaced:
+            segment.echo_key = self._echo_reference(segment)
         if item_id:
             self._segments[item_id] = segment
             # Bounds a segment whose speech_stopped never comes, which would
@@ -600,16 +798,22 @@ class VoiceBridge:
         if segment.surfaced:
             return
         key = spoken_key(segment.live)
-        if key in _STOP_WORDS or (
-            len(key) >= _BARGE_IN_MIN_CHARS and _echo_share(key, self._agent_key()) < _ECHO_MATCH
+        reference = self._echo_reference(segment)
+        if (key in _STOP_WORDS and key != reference) or (
+            len(key) >= _BARGE_IN_MIN_CHARS and not self._likely_echo(key, reference)
         ):
             await self._barge_in(segment)
 
     async def _barge_in(self, segment: _Segment) -> None:
         """The user talks over the agent: stop the reply and let them finish."""
+        if not segment.surfaced:
+            segment.echo_key = self._echo_reference(segment)
         segment.surfaced = True
         if self._responding or self._output_active or self._agent_state()[0] or self._pending_playback:
             self.stats.barge_ins += 1
+        # Detach unheard audio now. Deleting it at the provider must not
+        # delay stopping the speaker or let teardown promote a cut tail.
+        discarded = self._take_playback() if segment.mid_reply else ()
         generating = self._responding
         cancelled = await self._cut_reply() if generating else False
         self._output_active = False
@@ -622,8 +826,8 @@ class VoiceBridge:
         if segment.stopped_at is not None:
             # Some interruptions are only clear from the final transcript.
             await self._send_client({"type": "speech.stopped"})
-        if segment.mid_reply:
-            await self._discard_playback()
+        for item in discarded:
+            await self._delete_item(item, "interrupted playback")
 
     async def _cut_reply(self) -> bool:
         """Cancel the reply in progress and store what was said before the cut."""
@@ -646,7 +850,7 @@ class VoiceBridge:
         try:
             await self._send_provider(response_cancel_event())
             return True
-        except Exception:
+        except Exception:  # noqa: BLE001 - a closed socket must not block a user interruption
             logger.warning("[realtime-voice] cancel failed")
             return False
 
@@ -661,7 +865,7 @@ class VoiceBridge:
         await self._send_client({"type": "speech.stopped"})
         # Retrieval starts now, from the live transcript; the final one
         # arrives about 0.2 s later and restarts it only if it differs.
-        if (spoken_key(segment.live) and not is_small_talk(segment.live)
+        if (segment.echo_key is None and spoken_key(segment.live) and not is_small_talk(segment.live)
                 and not _prefer_live_context(spoken_key(segment.live)) and segment.prefetch is None):
             segment.query = segment.live
             segment.prefetch = self._prefetch(segment.live)
@@ -687,9 +891,7 @@ class VoiceBridge:
             return
         segment = self._segment_for(event)
         if segment is None:
-            # No speech_started seen for it: treat as an ordinary user turn.
-            item_id = event.get("item_id") if isinstance(event.get("item_id"), str) else None
-            segment = _Segment(item_id, held=False)
+            segment = self._unannounced_segment(event)
         await self._finish_segment(segment, text)
 
     async def _finish_segment(self, segment: _Segment, text: str, *, confirmed: bool = True) -> None:
@@ -701,7 +903,7 @@ class VoiceBridge:
             return
         segment.final = text, confirmed
         self._segments.setdefault(segment.item_id, segment)
-        while self._segments:
+        while self._segments and not self._closed:
             first = next(iter(self._segments.values()))
             if first.final is None:
                 if any(s.final is not None for s in self._segments.values()):
@@ -709,6 +911,26 @@ class VoiceBridge:
                 return
             final, verified = first.final
             await self._commit_segment(first, final, confirmed=verified)
+
+    def _accept_segment(self, segment: _Segment, text: str, *, confirmed: bool) -> bool:
+        key = spoken_key(text)
+        if not key:
+            return False
+        # Stopping playback is reversible UX. Only the final ASR can decide
+        # who spoke, including when a misleading live prefix caused the cut.
+        if segment.echo_key is not None:
+            verdict = self._held_verdict(segment, key)
+            if verdict != "user":
+                if verdict == "echo":
+                    self._echo_dropped += 1
+                    if confirmed:
+                        self.stats.continuity("echo_rejected")
+                logger.info("[realtime-voice] %s dropped len=%d", verdict, len(key))
+                return False
+        if confirmed:
+            self.stats.continuity("final_received")
+            self._accepted.append((text, segment.stopped_at or segment.arrived))
+        return True
 
     async def _commit_segment(self, segment: _Segment, text: str, *, confirmed: bool) -> None:
         segment.done = True
@@ -723,28 +945,31 @@ class VoiceBridge:
         ):
             segment.prefetch.cancel()
             segment.prefetch = None
-        if not segment.surfaced:
-            verdict = self._held_verdict(segment, key)
-            if verdict != "user":
-                if verdict == "echo" and key:
-                    self._echo_dropped += 1
-                logger.info("[realtime-voice] %s dropped len=%d", verdict, len(key))
-                await self._discard_item(segment.item_id)
-                await self._settle_playback()
-                await self._maybe_reply()
-                return
-            await self._barge_in(segment)
-        if not key:
+        if not self._accept_segment(segment, text, confirmed=confirmed):
             await self._discard_item(segment.item_id)
+            if segment.surfaced and segment.echo_key is not None:
+                # Retract the provisional interruption so the client leaves
+                # its waiting state even if no new response will be generated.
+                await self._send_client({"type": "interrupted"})
+            await self._settle_playback()
             await self._maybe_reply()
             return
+        if not segment.surfaced:
+            await self._barge_in(segment)
 
         await self._settle_playback()
+        if self._closed:
+            return  # A pending accepted final belongs to the drain.
         if self._tool_search and not self._tool_search.done():
             self._tool_search.cancel()
 
         logger.info("[realtime-voice] user transcript len=%d", len(text))
         self._user_message_id = None
+        if confirmed:
+            self._observe(
+                "user", text, channel="realtime_voice",
+                at=datetime.now(UTC) - timedelta(seconds=max(0, time.monotonic() - (segment.stopped_at or segment.arrived))),
+            )
         quiet = is_small_talk(text)
         if not quiet or not self._unanswered:
             self._local_turn = _prefer_live_context(key)
@@ -756,14 +981,11 @@ class VoiceBridge:
             if confirmed and not quiet and not self._local_turn:
                 self._prefetch_task = segment.prefetch or self._prefetch(text)
         if confirmed:
-            try:
-                self._user_message_id = await self._save_user_line(text)
-                self._remember_id(self._user_message_id)
-            except Exception:
-                logger.warning("[realtime-voice] user transcript not stored")
-            self._collect_transcript("user", text)
+            self._user_message_id = await self._persist(*self._accepted.popleft(), user=True)
             if not quiet:
                 self._prefetch_message_id = self._user_message_id
+        if self._closed:
+            return
         self._turn += 1
         self.stats.turn_ended(segment.stopped_at)
         # Small talk after a turn still waiting for its reply keeps that turn's memories.
@@ -780,9 +1002,45 @@ class VoiceBridge:
                 "message_id": self._user_message_id,
             })
 
+    # ASR often alternates between Arabic digits and Chinese numerals. Compare
+    # like fields only: a missing detail or a homophone is not a revised plan.
+    _ECHO_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+    _ECHO_DETAILS = (
+        re.compile(r"(?:上|下|本|这)?周[1-7]|今天|明天|后天|今晚|明晚"),
+        re.compile(r"[0-9十]{1,3}月[0-9十]{1,3}[日号]"),
+        re.compile(r"早上|上午|下午|晚上|中午|凌晨"),
+        re.compile(r"[0-9十]{1,3}点半?"),
+        re.compile(r"[东南西北正后][门站]|[A-Za-z0-9十]{1,5}号(?:口|线|门)"),
+    )
+    _ECHO_ACTION = re.compile(r"(不再|不|没(?:有)?|别)?(喜欢|参加|想去|愿意|同意|需要|去|来|带|喝|吃|要|见)")
+
+    @classmethod
+    def _likely_echo(cls, key: str, reference: str) -> bool:
+        """Allow high-overlap speech only when an audible fact changed."""
+        def normalized(text: str) -> str:
+            text = text.translate(cls._ECHO_DIGITS).replace("星期", "周").replace("礼拜", "周")
+            return text.replace("周日", "周7").replace("周天", "周7")
+
+        heard, said = normalized(key), normalized(reference)
+        if heard in said:
+            return True
+        if _echo_share(heard, said) < _ECHO_MATCH:
+            return False
+        for pattern in cls._ECHO_DETAILS:
+            prior = set(pattern.findall(said))
+            if prior and set(pattern.findall(heard)) - prior:
+                return False
+        actions = {(verb, bool(no)) for no, verb in cls._ECHO_ACTION.findall(said)}
+        for no, verb in cls._ECHO_ACTION.findall(heard):
+            negative = bool(no)
+            if (verb, not negative) in actions and (verb, negative) not in actions:
+                return False
+        return True
+
     def _held_verdict(self, segment: _Segment, key: str) -> str:
         """echo, backchannel or user, for speech that began over the agent."""
-        if not key:
+        reference = self._echo_reference(segment)
+        if key == reference:
             return "echo"
         if segment.mid_reply:
             if key in _STOP_WORDS:
@@ -792,18 +1050,16 @@ class VoiceBridge:
             if is_small_talk(key) or _BACKCHANNEL.fullmatch(key):
                 return "backchannel"
             if len(key) < _BARGE_IN_MIN_CHARS:
-                if key in self._agent_key():
+                if key in reference:
                     return "echo"
                 return "user" if len(key) >= 2 or key in {"不", "没", "错"} else "backchannel"
-            return "echo" if _echo_share(key, self._agent_key()) >= _ECHO_MATCH else "user"
+            return "echo" if self._likely_echo(key, reference) else "user"
         # Tail after playback: the reply has finished, so compare with it.
-        last = (spoken_key(self._pending_playback[-1].text) if self._pending_playback
-                else self._recent_replies[-1] if self._recent_replies else "")
-        if _echo_share(key, last) < _ECHO_MATCH:
+        if not self._likely_echo(key, reference):
             return "user"
         # A short one is echo only if it is how the line ended ("饭呢" after
         # "做晚饭呢"); "吃了" after "你吃了吗" is an answer.
-        if len(key) >= _TAIL_ECHO_MIN_CHARS or last.endswith(key):
+        if len(key) >= _TAIL_ECHO_MIN_CHARS or reference.endswith(key):
             return "echo"
         return "user"
 
@@ -819,7 +1075,7 @@ class VoiceBridge:
             return
         try:
             await self._send_provider(item_delete_event(item_id))
-        except Exception:
+        except Exception:  # noqa: BLE001 - provider item deletion is best effort
             logger.warning("[realtime-voice] %s not removed", what)
 
     async def _flush_deletes(self) -> None:
@@ -835,13 +1091,19 @@ class VoiceBridge:
         self, turn: int, task: asyncio.Task[MemoryResult | None] | None,
     ) -> None:
         """Wait (bounded) for this turn's retrieval, then ask for the reply."""
+        # Catch text sent since the last periodic page without holding the mic
+        # lock or serially adding SQL latency to the memory wait.
+        deadline = time.monotonic() + self._memory_wait_s
+        if self._sync:
+            await self.sync_dialogue(force=True)
         if task is not None and not task.done():
-            await asyncio.wait({task}, timeout=self._memory_wait_s)
+            await asyncio.wait({task}, timeout=max(0, deadline - time.monotonic()))
         async with self._lock:
             if self._closed or turn != self._turn:
                 return
             if task is not None and task is self._prefetch_task:
                 if not task.done():
+                    self.stats.continuity("retrieval_late")
                     task.cancel("memory_wait_elapsed")
                 elif not task.cancelled():
                     self._prefetch_result = task.result()
@@ -861,7 +1123,7 @@ class VoiceBridge:
         await self._request_reply()
 
     async def _request_reply(self, *, with_memories: bool = True) -> None:
-        result, self._prefetch_result = self._prefetch_result, None
+        result, self._prefetch_result = self._filtered(self._prefetch_result), None
         selected: list[str] = []
         if self._slot is not None and with_memories:
             if result and result.entries and not self._quiet_turn:
@@ -892,7 +1154,7 @@ class VoiceBridge:
         if message_id and self._record_memory_usage and (selected or result.candidate_ids):
             try:
                 self._record_memory_usage(message_id, selected, result.candidate_ids)
-            except Exception:
+            except Exception:  # noqa: BLE001 - optional diagnostics must not block audio
                 logger.warning("[realtime-voice] memory usage not recorded")
 
     def _reply_note(self, *, with_memories: bool = True) -> str:
@@ -1023,9 +1285,6 @@ class VoiceBridge:
         self._responding = False
         self._output_active = False
         self._cancel_pending = False
-        await self._flush_deletes()
-        await self._drop_greet_cue()
-        await self._drop_note()
         text = assistant_transcript(event) or "".join(self._assistant_parts).strip()
         self._assistant_parts = []
         discarded = self._discarding
@@ -1043,6 +1302,16 @@ class VoiceBridge:
             if (isinstance(item, dict) and item.get("type") == "message"
                     and item.get("role") == "assistant" and isinstance(item.get("id"), str)):
                 item_ids.add(item["id"])
+        # Record the completed response before the first cancellable socket
+        # operation, so close can settle it against the disconnect timestamp.
+        if text and not interrupted:
+            self._pending_playback.append(_PendingPlayback(
+                text, self._user_message_id, tuple(item_ids), self._playback_until,
+                bool(self._turn and not self._quiet_turn and not is_small_talk(text)),
+            ))
+        await self._flush_deletes()
+        await self._drop_greet_cue()
+        await self._drop_note()
         if interrupted:
             for item_id in item_ids:
                 await self._delete_item(item_id, "interrupted response")
@@ -1050,12 +1319,8 @@ class VoiceBridge:
             if interrupted:
                 await self._store_assistant(text, interrupted=True)
             else:
-                self._pending_playback.append(_PendingPlayback(
-                    text, self._user_message_id, tuple(item_ids), self._playback_until,
-                    bool(self._turn and not self._quiet_turn and not is_small_talk(text)),
-                ))
                 await self._settle_playback()
-                if self._pending_playback:
+                if self._pending_playback and not self._closed:
                     self._watch_playback(self._playback_until)
             if not self._closed:
                 await self._send_client({
@@ -1063,6 +1328,8 @@ class VoiceBridge:
                     "text": text,
                     "interrupted": interrupted,
                 })
+        if self._closed:
+            return
         await self._send_client({"type": "response.done", "interrupted": interrupted})
         calls, self._ready_calls = self._ready_calls, []
         # A successful tool request can be silent, even if the provider attached
@@ -1091,36 +1358,70 @@ class VoiceBridge:
         # this again, so do not commit a line while that verdict is pending.
         if any(s.mid_reply and not s.surfaced and not s.done for s in self._segments.values()):
             return
-        while self._pending_playback and self._pending_playback[0].until <= time.monotonic():
+        now = self._ended_at if self._ended_at is not None else time.monotonic()
+        while self._pending_playback and self._pending_playback[0].until <= now:
             played = self._pending_playback.popleft()
-            await self._store_assistant(played.text, interrupted=False, reply_to=played.reply_to)
+            await self._store_assistant(played.text, interrupted=False, reply_to=played.reply_to, at=played.until)
             await self._guard_repeat(played.text)
             if played.use_as_topic:
                 self._last_assistant_text = played.text
 
-    async def _discard_playback(self) -> None:
+    def _take_playback(self) -> tuple[str, ...]:
         # Cancelled audio must also leave the provider conversation. Otherwise
         # it can refer to a fact the user never heard after an interruption.
-        while self._pending_playback:
-            cut = self._pending_playback.popleft()
-            for item_id in cut.item_ids:
-                await self._delete_item(item_id, "interrupted playback")
+        pending, self._pending_playback = self._pending_playback, deque()
+        return tuple(item for cut in pending for item in cut.item_ids)
+
+    async def _persist(self, text: str, at: float, *, user: bool, reply_to: str | None = None) -> str | None:
+        """Give the serial writer to close if its pump is cancelled mid-INSERT.
+
+        The task owns the receipt too. A cancellation after the database
+        committed must never cause a second insert or lose the message ID.
+        """
+        async def write() -> str | None:
+            message_id = None
+            try:
+                if self._sync is not None:
+                    # A late final belongs before the text typed after hangup.
+                    # Derive wall time from the server observation, never a client clock.
+                    lag = min(_SEGMENT_MAX_S, max(0, time.monotonic() - at)) if at else 0
+                    spoken = datetime.now(UTC) - timedelta(seconds=lag)
+                    previous = self._sync.spoken_at
+                    self._sync.spoken_at = max(spoken, previous + timedelta(milliseconds=1)) if previous else spoken
+                if user:
+                    message_id = await self._save_user_line(text)
+                else:
+                    message_id = await self._save_assistant_line(text, reply_to, False)
+            except Exception:  # noqa: BLE001 - count failed writes without exposing transcript data
+                logger.warning("[realtime-voice] %s transcript not stored", "user" if user else "assistant")
+            finally:
+                if not message_id:
+                    self.stats.continuity("final_failed" if user else "assistant_failed")
+            self._collect_transcript("user" if user else "assistant", text)
+            if message_id:
+                self._remember_id(message_id)
+                self.stats.continuity("final_saved" if user else "assistant_saved")
+                if user and self._closed:
+                    self.stats.continuity("final_drained")
+            return message_id
+
+        self._writer = asyncio.create_task(write())
+        return await asyncio.shield(self._writer)
 
     async def _store_assistant(
-        self, text: str, *, interrupted: bool, reply_to: str | None = None,
+        self, text: str, *, interrupted: bool, reply_to: str | None = None, at: float = 0,
     ) -> None:
         logger.info(
             "[realtime-voice] assistant transcript len=%d interrupted=%s",
             len(text), interrupted,
         )
+        if not interrupted:
+            await self._persist(text, at, user=False, reply_to=reply_to)
+            return
         try:
-            message_id = await self._save_assistant_line(
-                text, self._user_message_id if interrupted else reply_to, interrupted,
-            )
-            self._collect_transcript("assistant", text, interrupted=interrupted)
-            if not interrupted:
-                self._remember_id(message_id)
-        except Exception:
+            await self._save_assistant_line(text, self._user_message_id, True)
+            self._collect_transcript("assistant", text, interrupted=True)
+        except Exception:  # noqa: BLE001 - interrupted content is never memory evidence
             logger.warning("[realtime-voice] assistant transcript not stored")
 
     async def _drop_note(self) -> None:
@@ -1161,7 +1462,7 @@ class VoiceBridge:
             if query.strip() and turn == self._turn:
                 self._tool_search = asyncio.create_task(self._search(query[:500], None))
                 try:
-                    result = await self._tool_search
+                    result = self._filtered(await self._tool_search)
                 except asyncio.CancelledError:
                     if self._closed or asyncio.current_task().cancelling():
                         raise
@@ -1173,11 +1474,21 @@ class VoiceBridge:
                 [entry["line"] for entry in result.entries] if result else [], char_budget=1600,
             ) or "没有找到相关记忆。"
             outputs.append((call_id, output, result))
+        # A phone edit may land while recall_memory runs. Close the tool
+        # before appending the text; never credit an already obsolete result.
+        sync = self._sync
+        page = []
+        if sync:
+            async with sync.guard:
+                page = await sync.poll(self.stats, force=True)
         async with self._lock:
             self._tool_running = False
             if self._closed:
                 return
-            superseded = turn != self._turn or self._user_speaking() or self._unanswered
+            newer_voice = turn != self._turn or self._user_speaking() or self._unanswered
+            superseded = newer_voice or any(
+                row["role"] == "user" and spoken_row(row) is not None for row in page
+            )
             for call_id, output, result in outputs:
                 if superseded:
                     output = "用户已经继续说话，请以最新话题为准。"
@@ -1185,6 +1496,8 @@ class VoiceBridge:
                 if result and not superseded:
                     selected = [e["id"] for e in result.entries if e.get("id") and e["line"] in output]
                     self._credit_memories(message_id, selected, result)
+            if sync and not newer_voice:
+                await self._apply_page(sync, page)
             if self._unanswered:
                 # The user moved on; their new turn gets the reply, with the
                 # tool output already in context.
@@ -1211,7 +1524,7 @@ class VoiceBridge:
             if exc.args == ("memory_wait_elapsed",):
                 self.stats.retrieval(time.monotonic() - started, timed_out=True)
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - keep the call open if optional retrieval fails
             logger.warning("[realtime-voice] memory retrieval failed")
         return None
 
@@ -1239,12 +1552,14 @@ class VoiceBridge:
         """Client requests interruption."""
         if self._responding or self._output_active or self._agent_state()[0]:
             self.stats.client_interrupts += 1
+            discarded = self._take_playback()
             if self._responding:
                 await self._cut_reply()
             self._output_active = False
             self._playback_started = self._playback_until = 0.0
             await self._send_client({"type": "interrupted"})
-            await self._discard_playback()
+            for item in discarded:
+                await self._delete_item(item, "interrupted playback")
 
     async def _greet(self) -> None:
         """Client requests an opening greeting: the agent speaks first."""

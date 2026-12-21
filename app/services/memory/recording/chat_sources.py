@@ -120,6 +120,9 @@ async def load_chat_sources(*, conversation_id: str, user_id: str, workspace_id:
         is_reply = (reply_turn_id is not None and row['role'] == 'assistant'
                     and (row.get('metadata') or {}).get('achievement_turn_id') == reply_turn_id)
         row['_memory_context_only'] = row['id'] not in eligible_ids and not is_reply
+        # Recovery may only inspect this exact persisted turn or checkpoint.
+        # The historical window is for disambiguation, never an admission list.
+        row['_explicit_source'] = row['id'] in explicit or is_reply
     if any(sum(r['role'] == role and not r['_memory_context_only'] for r in rows) > 100
            for role in ('user', 'assistant')):
         raise MemoryProgressError("source_batch_limit")

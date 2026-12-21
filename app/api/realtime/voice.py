@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from dataclasses import dataclass
 
 from fastapi import APIRouter, WebSocket
 from starlette.websockets import WebSocketDisconnect
@@ -29,11 +30,24 @@ from app.config import settings
 from app.db import db
 from app.redis_client import is_redis_healthy
 from app.services.interaction.boundary import get_patience, get_patience_zone
+from app.services.realtime_voice.billing import tokens_by_model
 from app.services.realtime_voice.bridge import MemoryResult, VoiceBridge
 from app.services.realtime_voice.context import load_call_context
+from app.services.realtime_voice.dialogue_sync import DialogueSync
 from app.services.realtime_voice.feature_gate import is_voice_call_enabled
-from app.services.realtime_voice.instructions import clock_line, is_small_talk, memory_lines, spoken_key, turn_voice_hint
-from app.services.realtime_voice.lock import acquire_call, refresh_call, release_call
+from app.services.realtime_voice.instructions import (
+    clock_line,
+    is_small_talk,
+    memory_lines,
+    spoken_key,
+    turn_voice_hint,
+)
+from app.services.realtime_voice.lock import (
+    acquire_call,
+    draining,
+    refresh_call,
+    release_call,
+)
 from app.services.realtime_voice.persist import (
     CallMemoryBuffer,
     save_assistant_transcript,
@@ -41,7 +55,6 @@ from app.services.realtime_voice.persist import (
     schedule_user_present,
 )
 from app.services.realtime_voice.protocol import SAMPLE_RATE
-from app.services.realtime_voice.billing import tokens_by_model
 from app.services.realtime_voice.provider import (
     RealtimeSetupError,
     RealtimeSocket,
@@ -49,9 +62,6 @@ from app.services.realtime_voice.provider import (
     connect_realtime,
     realtime_url,
 )
-from app.services.speech_output.client import SpeechSynthesisError
-from app.services.speech_output.style import build_call_delivery_hint
-from app.services.speech_output.voices import get_agent_tts_settings, resolve_agent_tts_model
 from app.services.runtime.ws_auth import (
     CHAT_PROTOCOL,
     SocketPrincipal,
@@ -61,6 +71,12 @@ from app.services.runtime.ws_auth import (
     offered_ticket,
     origin_allowed,
 )
+from app.services.speech_output.client import SpeechSynthesisError
+from app.services.speech_output.style import build_call_delivery_hint
+from app.services.speech_output.voices import (
+    get_agent_tts_settings,
+    resolve_agent_tts_model,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +84,9 @@ router = APIRouter(tags=["realtime-voice"])
 
 # Max call duration: 28 minutes
 _MAX_CALL_SECONDS = 28 * 60
+# Only finish VAD segments observed before client disconnect. Keep this
+# plus the bounded DB drain within the cross-worker marker lifetime.
+_FINAL_ASR_WAIT_S = 0.35
 # Warn client 60s before forced disconnect
 _EXPIRY_WARNING_SECONDS = 60
 # Idle timeout: close if no audio or event for this long
@@ -86,9 +105,31 @@ async def _desktop_access(principal: SocketPrincipal, conversation_id: str, *, v
             return await desktop_session_active(
                 principal.user_id, principal.desktop_id, conversation_id, verify_owner=verify_owner,
             )
-    except Exception:
+    except Exception:  # noqa: BLE001 - desktop authorization check unavailable
         logger.warning("[realtime-voice] desktop authorization check unavailable")
         return False
+
+
+@dataclass(frozen=True)
+class _AdminCall:
+    principal: SocketPrincipal
+    target: dict
+
+    async def current(self) -> bool:
+        return self.target == await _admin_scope(self.principal, self.target["conversation_id"])
+
+
+async def _admin_scope(principal: SocketPrincipal, conversation_id: str) -> dict | None:
+    """Keep the admin voice exception bound to this user's live SQL ownership."""
+    from app.services.desktop_login import admin_voice_target
+
+    try:
+        async with asyncio.timeout(2):
+            scope = await admin_voice_target(principal.user_id, conversation_id)
+        return scope if principal.expires_at > time.time() else None
+    except Exception:  # noqa: BLE001 - a failed scope check must close the privileged call
+        logger.warning("[realtime-voice] admin authorization check unavailable")
+        return None
 
 
 @router.websocket("/ws/voice/{conversation_id}")
@@ -113,7 +154,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     if desktop and not await _desktop_access(desktop, conversation_id, verify_owner=True):
         await websocket.close(code=4401, reason="desktop_authorization_ended")
         return
-    platform = "desktop" if desktop else _client_platform(websocket)
+    platform = _client_platform(websocket, desktop=bool(desktop))
     conv = await db.conversation.find_unique(
         where={"id": conversation_id},
         include={"agent": True},
@@ -121,7 +162,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     if not conv or conv.isDeleted or not conv.agent:
         await websocket.close(code=4004, reason="conversation_not_found")
         return
-    if (principal.role != "admin" and principal.user_id != conv.userId) or conv.agent.userId != conv.userId:
+    if principal.user_id != conv.userId or conv.agent.userId != conv.userId:
         await websocket.close(code=4403, reason="conversation_access_denied")
         return
     if conv.agent.status == "provisioning":
@@ -129,7 +170,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         return
     try:
         patience = await get_patience(str(conv.agent.id), conv.userId)
-    except Exception:
+    except Exception:  # noqa: BLE001 - patience lookup failed
         logger.warning("[realtime-voice] patience lookup failed")
         await websocket.close(code=1011, reason="patience_unavailable")
         return
@@ -150,9 +191,17 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     if await chat_block.is_blocked(conv.userId, role=principal.role):
         await websocket.close(code=4403, reason="ai_relay_blocked")
         return
-    # Desktop eligibility was checked from its single-use grant above. A query
-    # string or an ordinary chat ticket can never opt into that separate gate.
-    if not desktop and not await is_voice_call_enabled():
+    # Only a current admin calling their own active companion may bypass the
+    # ordinary switch. Text takeover and the request's platform grant no access.
+    admin = None
+    if not desktop and principal.role == "admin":
+        target = await _admin_scope(principal, conversation_id)
+        if (not target or target["agent_id"] != conv.agent.id
+                or target["workspace_id"] != getattr(conv, "workspaceId", None)):
+            await websocket.close(code=4403, reason="conversation_access_denied")
+            return
+        admin = _AdminCall(principal, target)
+    elif not desktop and not await is_voice_call_enabled():
         await websocket.close(code=4403, reason="voice_call_disabled")
         return
 
@@ -165,7 +214,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     # --- Acquire per-conversation call lock ---
     try:
         token = await acquire_call(conversation_id)
-    except Exception:
+    except Exception:  # noqa: BLE001 - call lock unavailable
         logger.warning("[realtime-voice] call lock unavailable")
         await _fail(websocket, "unavailable", "实时语音暂时不可用")
         return
@@ -177,6 +226,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
     memory = CallMemoryBuffer(
         user_id=conv.userId, workspace_id=getattr(conv, "workspaceId", None),
         conversation_id=conversation_id, agent_id=str(conv.agent.id),
+        conversation_generation=getattr(conv, "executionGeneration", None),
     )
     model = ""
     try:
@@ -201,7 +251,12 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
             await _fail(websocket, "not_configured", "实时语音模型或音色配置不可用")
             return
         voice = profile.voice_id
+        sync = DialogueSync(
+            conversation_id, conv.userId, str(conv.agent.id), getattr(conv, "workspaceId", None),
+            generation=getattr(conv, "executionGeneration", None),
+        )
         persona, instructions, history, greet_cue = await load_call_context(
+            sync=sync,
             agent=conv.agent,
             user_id=conv.userId,
             workspace_id=getattr(conv, "workspaceId", None),
@@ -225,8 +280,22 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
             if desktop and not await _desktop_access(desktop, conversation_id, verify_owner=True):
                 await _fail(websocket, "desktop_authorization_ended", "请用伴生 App 重新扫码授权")
                 return
+            if admin and not await admin.current():
+                await _fail(websocket, "voice_authorization_ended", "语音授权已失效，请重新登录")
+                return
             from app.services.realtime_voice.call_stats import CallStats
+            stats = CallStats(
+                platform=platform, model=model,
+                vad_threshold=settings.dashscope_realtime_vad_threshold,
+                silence_ms=settings.dashscope_realtime_silence_ms,
+            )
+            stats.ensure_continuity()
+            voice_segments = sync.channels.count("realtime_voice")
+            stats.continuity("history_voice", voice_segments)
+            stats.continuity("history_text", len(sync.channels) - voice_segments)
+            memory.stats = stats
             bridge = _bridge(
+                sync=sync,
                 memory=memory,
                 sock=sock,
                 websocket=websocket,
@@ -240,11 +309,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 output_volume=profile.volume,
                 initial_topic=_recent_topic(history),
                 earlier_replies=[t["text"] for t in history if t["role"] == "assistant"],
-                stats=CallStats(
-                    platform=platform, model=model,
-                    vad_threshold=settings.dashscope_realtime_vad_threshold,
-                    silence_ms=settings.dashscope_realtime_silence_ms,
-                ),
+                stats=stats,
             )
             await websocket.send_json({
                 "type": "ready",
@@ -263,6 +328,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 conversation_id=conversation_id,
                 token=token,
                 desktop=desktop,
+                admin=admin,
             )
     except RealtimeSetupError as exc:
         logger.warning("[realtime-voice] setup failed: %s", exc)
@@ -286,7 +352,9 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                     agent_id=str(conv.agent.id),
                     user_id=conv.userId,
                 )
-                from app.services.realtime_voice.call_stats import persist as persist_call_stats
+                from app.services.realtime_voice.call_stats import (
+                    persist as persist_call_stats,
+                )
                 await persist_call_stats(
                     bridge.stats, bridge.stats_summary,
                     user_id=conv.userId, workspace_id=getattr(conv, "workspaceId", None),
@@ -299,7 +367,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 logger.warning("[realtime-voice] memory flush scheduling failed", exc_info=True)
             try:
                 await release_call(conversation_id, token)
-            except Exception:
+            except Exception:  # noqa: BLE001 - lease expiry remains the fallback
                 logger.warning("[realtime-voice] call lock release failed")
 
 
@@ -354,10 +422,12 @@ async def _record_call_usage(
 # Bridge factory
 # ---------------------------------------------------------------------------
 
-def _client_platform(websocket) -> str:
+def _client_platform(websocket, *, desktop: bool = False) -> str:
     """The app sends ?platform=android|ios; older builds send nothing."""
     params = getattr(websocket, "query_params", None) or {}
     value = str(params.get("platform") or "").strip().lower()
+    if desktop:
+        return value if value in {"macos", "windows"} else "desktop"
     return value if value in {"android", "ios"} else "unknown"
 
 
@@ -392,6 +462,7 @@ def _bridge(
     output_volume: int = 50,
     initial_topic: str = "",
     memory: CallMemoryBuffer | None = None,
+    sync: DialogueSync | None = None,
     earlier_replies: list[str] | None = None,
     stats=None,
 ) -> VoiceBridge:
@@ -444,6 +515,8 @@ def _bridge(
             workspace_id=workspace_id,
             model=model,
             text=text,
+            **({"spoken_at": sync.spoken_at, "conversation_generation": sync.generation,
+                "agent_id": sync.agent_id} if sync else {}),
         )
         if memory is not None:
             memory.record(message_id, user=True)
@@ -456,6 +529,8 @@ def _bridge(
             workspace_id=workspace_id,
             model=model,
             text=text,
+            **({"spoken_at": sync.spoken_at, "conversation_generation": sync.generation,
+                "agent_id": sync.agent_id} if sync else {}),
             user_message_id=user_message_id,
             interrupted=interrupted,
         )
@@ -465,6 +540,7 @@ def _bridge(
 
     return VoiceBridge(
         send_provider=sock.send_event,
+        sync=sync,
         send_client=websocket.send_json,
         retrieve_memories=retrieve,
         record_usage=record_usage,
@@ -490,19 +566,21 @@ def _bridge(
 async def _run_pumps(
     *, websocket, sock, bridge, conversation_id: str, token: str,
     desktop: SocketPrincipal | None = None,
+    admin: _AdminCall | None = None,
 ) -> None:
     """Run client, provider, refresh and idle-timeout pumps concurrently."""
 
     last_activity = time.monotonic()
+    client_left = False
 
     async def pump_client():
-        nonlocal last_activity
+        nonlocal last_activity, client_left
         try:
             while True:
                 message = await websocket.receive()
                 last_activity = time.monotonic()
                 if message["type"] == "websocket.disconnect":
-                    return
+                    break
                 data = message.get("bytes")
                 if data is not None:
                     await bridge.feed_audio(data)
@@ -511,12 +589,21 @@ async def _run_pumps(
                 if isinstance(text, str):
                     await bridge.feed_client_text(text)
         except WebSocketDisconnect:
-            return
+            pass
+        client_left = True
+        bridge.begin_close()
 
     async def pump_provider():
         nonlocal last_activity
         async for event in sock:
             last_activity = time.monotonic()
+            if client_left:
+                # Continue receiving only the final text of existing input.
+                # Do not dispatch new speech, tools or client broadcasts.
+                if not bridge.capture_close_final(event):
+                    return
+                await asyncio.sleep(0)
+                continue
             await bridge.feed_provider_event(event)
 
     async def refresh():
@@ -525,6 +612,11 @@ async def _run_pumps(
             if not await refresh_call(conversation_id, token):
                 await _send(websocket, {"type": "error", "code": "call_lock_lost"})
                 return
+
+    async def pump_dialogue():
+        while True:
+            await bridge.sync_dialogue()
+            await asyncio.sleep(1.5)
 
     async def idle_watchdog():
         """Close if no activity for _IDLE_TIMEOUT_SECONDS."""
@@ -535,6 +627,12 @@ async def _run_pumps(
                     "type": "warning",
                     "message": "通话因长时间无活动自动结束",
                 })
+                return
+
+    async def watch_admin(grant: _AdminCall):
+        while True:
+            await asyncio.sleep(min(_DESKTOP_CHECK_SECONDS, max(0, grant.principal.expires_at - time.time())))
+            if not await grant.current():
                 return
 
     async def watch_desktop(grant: SocketPrincipal):
@@ -551,25 +649,48 @@ async def _run_pumps(
     )
 
     stalled = asyncio.create_task(bridge.provider_stalled.wait())
+    client = asyncio.create_task(pump_client())
+    provider = asyncio.create_task(pump_provider())
     tasks = {
-        asyncio.create_task(pump_client()),
-        asyncio.create_task(pump_provider()),
+        client,
+        provider,
         asyncio.create_task(refresh()),
         asyncio.create_task(idle_watchdog()),
+        asyncio.create_task(pump_dialogue()),
         stalled,
     }
-    authorization = asyncio.create_task(watch_desktop(desktop)) if desktop else None
+    authorization = None
+    if desktop:
+        authorization = asyncio.create_task(watch_desktop(desktop))
+    elif admin:
+        authorization = asyncio.create_task(watch_admin(admin))
     if authorization:
         tasks.add(authorization)
+    done = set()
     try:
         done, _ = await asyncio.wait(tasks, timeout=max_seconds, return_when=asyncio.FIRST_COMPLETED)
     finally:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        # Freeze estimated playback at disconnect, not after provider cleanup.
+        # A committed user turn still belongs to this conversation.
+        bridge.begin_close()
+        async with draining(conversation_id, token):
+            try:
+                if client_left and done == {client} and bridge.awaiting_final:
+                    # A revoked lease or desktop authorization also ends the grace period.
+                    await asyncio.wait(tasks - {client}, timeout=_FINAL_ASR_WAIT_S,
+                                       return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await bridge.aclose()
     if authorization in done:
-        await _send(websocket, {"type": "error", "code": "desktop_authorization_ended"})
+        if desktop:
+            await _send(websocket, {"type": "error", "code": "desktop_authorization_ended"})
+        else:
+            await _send(websocket, {"type": "error", "code": "voice_authorization_ended",
+                                    "message": "语音授权已失效，请重新登录"})
     elif stalled in done:
         await _send(websocket, {
             "type": "error", "code": "voice_stream_stalled",
@@ -590,22 +711,20 @@ async def _run_pumps(
 # ---------------------------------------------------------------------------
 
 async def _accounts_current(principal, owner_id: str) -> bool:
-    owner = await db.user.find_unique(where={"id": owner_id})
-    if not owner or owner.status != "active" or owner.archivedAt is not None:
+    if principal.user_id != owner_id:
+        return False
+    try:
+        owner = await db.user.find_unique(where={"id": owner_id})
+    except Exception:  # noqa: BLE001 - failed SQL identity reads always refuse the call
+        return False
+    if (not owner or owner.status != "active" or owner.archivedAt is not None
+            or getattr(owner, "deletionRequestedAt", None) is not None
+            or getattr(owner, "deletionDueAt", None) is not None):
         return False
     if getattr(principal, "desktop_id", None):
-        # The desktop grant has already checked the owner role and lifecycle.
-        # Even when that owner is an admin the device is only an ordinary user.
-        return principal.user_id == owner_id and principal.role == "user" and owner.role in ("user", "admin")
-    if principal.user_id == owner_id:
-        return owner.role == principal.role
-    actor = await db.user.find_unique(where={"id": principal.user_id})
-    return bool(
-        actor
-        and actor.status == "active"
-        and actor.archivedAt is None
-        and actor.role == principal.role
-    )
+        # A paired device is always an ordinary, conversation-scoped principal.
+        return principal.role == "user" and owner.role in ("user", "admin")
+    return owner.role == principal.role
 
 
 async def _fail(websocket: WebSocket, code: str, message: str) -> None:

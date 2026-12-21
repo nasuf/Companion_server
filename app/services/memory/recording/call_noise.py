@@ -1,6 +1,6 @@
 """通话转写抽出的"事实"里, 哪些只是通话本身的噪声 (VOICE01.04)。
 
-只用于整批来源都是实时语音转写的抽取 (见 post_process 的 source_channel)。文字聊天不走这里。
+按事实对应的持久化来源判断。纯文字事实保留原有规则，来源不明的混批保守执行通话过滤。
 2026-11-07 起的 77 条通话衍生记忆里, 有 35 条属于下面三类, 例如"用户听得清""用户称正在说测试
 的事情""用户询问AI是否推荐过地方""我这会儿正换衣服"。它们不是关于用户或 AI 的事实,
 存进去只会在下一次聊天里被当成事实带出来。
@@ -18,6 +18,34 @@ from __future__ import annotations
 import re
 
 CALL_CHANNEL = "realtime_voice"
+
+# Positions are 1-based in the extraction result and refer only to the exact
+# ordered inputs of this plan. They are never message IDs supplied by a model.
+SourceChannel = str | tuple[bool, ...] | None
+
+
+def call_sources(messages: list[dict]) -> SourceChannel:
+    """Compact channel provenance, including a mask only for mixed batches."""
+    flags = tuple(
+        isinstance(row.get("metadata"), dict) and row["metadata"].get("channel") == CALL_CHANNEL
+        for row in messages
+    )
+    if not any(flags):
+        return None
+    return CALL_CHANNEL if all(flags) else flags
+
+
+def uses_call_source(channel: SourceChannel, indices: object) -> bool:
+    if not isinstance(channel, tuple):
+        return channel == CALL_CHANNEL
+    # A missing or malformed attribution must not let a call-mechanics fact
+    # through. Text-only batches never reach this fallback.
+    if (not isinstance(indices, list) or not 1 <= len(indices) <= len(channel)
+            or any(type(i) is not int or not 1 <= i <= len(channel) for i in indices)
+            or len(set(indices)) != len(indices)):
+        return any(channel)
+    return any(channel[i - 1] for i in indices)
+
 
 # Match the whole fact. Words like “测试”, “信号” and “打电话” also appear
 # in professions, appointments and preferences unrelated to this connection.

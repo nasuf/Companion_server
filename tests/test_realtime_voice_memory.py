@@ -654,7 +654,7 @@ async def test_recent_messages_skip_cards_and_keep_time_and_channel(monkeypatch)
     ]
 
     async def find_many(**kwargs):
-        assert kwargs["take"] == 40
+        assert kwargs["take"] == 80
         return rows
 
     monkeypatch.setattr(context.db, "message", SimpleNamespace(find_many=find_many), raising=False)

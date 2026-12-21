@@ -19,7 +19,7 @@ import json
 from uuid import uuid4
 
 from app.redis_client import get_redis
-from app.services.memory.recording.outcomes import MemoryProgressError
+from app.services.memory.recording.outcomes import MemoryProgressError, active_checkpoint
 from app.services.runtime import user_erasure
 
 _KEY_FMT = "mem:extract:wm:{conv}:{side}"
@@ -127,9 +127,22 @@ async def set_watermark(conversation_id: str, side: str, ts: datetime, *,
         # Even a first-window writer must not recreate private state after an
         # account erasure. This is the existing short DB fence, not a new lock
         # around extraction/provider I/O or per-memory deletion generation.
-        async with user_erasure.conversation_write_scope(conversation_id):
+        async with user_erasure.conversation_write_scope(conversation_id) as tx:
+            # The SQL source plan and the Redis CAS are separate commits.
+            # While this short transaction holds the conversation read lock,
+            # refuse a late acknowledgement after deletion and restoration.
+            attempt = active_checkpoint()
+            if attempt is not None and attempt.conversation_generation is not None:
+                current = await tx.query_raw(
+                    """SELECT 1 AS valid FROM conversations WHERE id=$1
+                       AND execution_generation=$2 AND agent_id=$3 AND NOT is_deleted""",
+                    conversation_id, attempt.conversation_generation, attempt.agent_id)
+                if not current:
+                    raise MemoryProgressError("scope_invalid")
             redis = await get_redis()
             result = await redis.eval(_CAS, 1, key, 'present' if expected else 'absent', previous, value, _TTL_SEC)
+    except MemoryProgressError:
+        raise
     except Exception as exc:
         raise MemoryProgressError('watermark_write_unavailable') from exc
     if result != 1:

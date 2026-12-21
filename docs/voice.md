@@ -30,19 +30,23 @@ for bare voices. The Agent preview reflects the draft profile and selected emoti
 
 ## Switch
 
-`system_config.voice_call_enabled` is **off by default** and is changed in the admin
-console (系统设置). Reads are uncached and a read failure counts as off. Clients poll
-`GET /chat/features` to show or hide the call button; iOS and Android follow the same
-switch.
+`system_config.voice_call_enabled` is off by default for ordinary users.
+The admin console (系统设置) reads and writes that global setting. Both iOS
+and Android read their own effective eligibility from `GET /chat/features`.
+A failed read hides the call button.
 
-The paired desktop supports a separate single-account trial. The Redis key
-`desktop:voice:pilot:v1` holds only the lowercase SHA-256 hex digest of the
-verified internal user ID, never a display name. While set, paired desktop voice
-requires that exact account. Leave the global switch off for a private trial.
-Removing the key ends trial access. With no key, ordinary users follow the global
-switch and admins are ineligible for desktop pairing. The trial never changes
-the phone voice feature or grants administrative rights. Recheck the configured
-account after Redis maintenance. A failed Redis check stops desktop access.
+An active SQL administrator can call their own live companion on mobile
+and authorize a paired desktop even when the ordinary switch is off. The
+role from an old JWT, a platform parameter and an admin text takeover cannot
+authorize another account's call. Both clients recheck the active account,
+workspace, character and conversation before ready and periodically during
+the call. Revocation, demotion or a lifecycle change ends the exception.
+A paired desktop always receives an ordinary voice-only ticket.
+
+The existing `desktop:voice:pilot:v1` key stays in Redis. While present,
+ordinary desktop pairing remains closed. Its digest cannot restore a former
+administrator's privileges. Without that key, ordinary users follow the global
+switch. No account list or global flag is rewritten by this release.
 
 ## Entry checks (in order)
 
@@ -60,25 +64,46 @@ sees a generic error, not the reason.
 ## Limits and data
 
 - Maximum call length 28 minutes; the client gets `session.expiring` first.
-- Recent messages stay in their original roles. Up to 40 rows feed the latest
-  eight merged turns. Long turns keep the opening and tail. An active topic
-  skips older recap generation. After a three-hour gap only a dated recap of
-  the earlier session can be supplied. A failed history read or incomplete
-  history acknowledgement stops setup rather than seeding a partial conversation.
-- Confirmed transcripts on the same conversation use `hiddenFromTimeline=true`.
-  The UI hides them. Chat context can use them before long-term extraction
-  finishes. An assistant reply is eligible only after estimated playback
-  (PCM duration plus 250 ms). The client does not acknowledge individual samples.
-  A cancelled reply is removed from provider history when its item ID is known.
-- The live session carries immediate context. ASR drafts can start a speculative
-  lookup. Only matching final text can use that result. Explicit corrections
-  and immediate recall use live context first. Other turns have a bounded
-  memory wait (default 600 ms), a rolling block and a separate recall tool.
-- Long-term extraction runs serially in the background after three final user
-  segments and a reply, after 45 seconds from the first pending user segment,
-  or at 60 rows. Hang-up flushes the tail. The shared cursor and SQL receipts
-  own deduplication and recovery. Earlier messages for disambiguation are
-  context only. No new independent retry queue is introduced.
+- One authenticated conversation supplies text chat, mobile calls and a
+  paired desktop. The desktop remains bound to the approved conversation.
+  At setup, the newest 80 rows supply up to 16 merged speaker segments,
+  preserving the first and latest words within 300 characters per segment.
+  The call can include up to four additional recent corrections displaced by
+  the window. Setup waits for the provider to acknowledge the history.
+- After a three-hour gap, an earlier session can supply a dated recap. If no
+  recap is available, a substantive user line from the last day may be used
+  in the **user** role with its timestamp. Text can resume a dated prior line
+  when explicitly asked. A new topic does not replay the entire old session.
+- The live call reads at most 24 additional committed chat rows per poll,
+  normally every 1.5 seconds while idle and again before a voice answer.
+  Each page is scoped to the original owner, character, workspace, conversation
+  and generation. Text, available image descriptions, recorded-audio transcripts
+  and link titles go to the model as dialogue, without a second response request.
+  No raw media, card destination or voice transcript is echoed by this reader.
+  A read failure leaves the cursor eligible for a later catch-up.
+- The current conversation supplies explicit corrections separately from
+  long-term extraction. Only user-authored words qualify. Event time orders
+  delayed changes. Competing recalled facts are suppressed from the rolling
+  voice slot, new searches, tool outputs and text response inputs, while
+  explicitly historical questions retain their timeline. Bounded language
+  rules can miss ambiguous changes. They do not rewrite stored history.
+- Confirmed transcripts use hiddenFromTimeline=true. The ordinary timeline
+  hides them. Both text reply routes can use them immediately. On hang-up
+  the client stops recording, the server freezes the estimated playback
+  boundary and waits at most 350 ms for pending speech ends, then up to
+  1.2 seconds for the serial writer. A short Redis lease coordinates readers
+  on different workers. No provisional transcript is committed. A played
+  reply still relies on PCM duration plus a buffer, not a speaker receipt.
+- ASR drafts can prefetch memories and interrupt playback. Final transcripts
+  are checked again for echo, including negations and small corrections.
+  Retrieval has a bounded wait (600 ms default), with timeouts counted.
+- Background extraction starts after three confirmed user segments and a
+  reply, 45 seconds from the first pending user segment, 60 rows or hang-up.
+  A mixed batch filters noise by fact provenance. The existing SQL receipts
+  and per-side cursors account for late sources and prevent duplicate writes.
+  Transient failures retry at 1, 4 and 12 seconds; hang-up interrupts backoff
+  and has two final retries at 1 and 4 seconds. Disabled and expired scopes
+  are not retried. A sustained outage is visible as incomplete processing.
 - If a started response stops sending PCM for 12 seconds, the client receives
   `voice_stream_stalled` and the call closes. Do not automatically replay the
   last reply. The monitor is independent of microphone and ping traffic.
@@ -130,7 +155,8 @@ same Redis as the voice workers. No database migration or prompt change is neede
    Replacing or revoking a grant invalidates unconsumed voice tickets as well.
 5. The voice worker checks the grant at handshake and again before ready.
    During calls it checks Redis every 3 seconds and rechecks SQL ownership and
-   lifecycle generations every tenth check. A failed check ends the call.
-   Existing call diagnostics mark these sessions as `desktop` based on the
-   validated ticket. Operators should use the existing bounded call baseline.
+   lifecycle generations on every check for administrators and every tenth
+   check otherwise. A failed check ends the call. Diagnostics distinguish
+   `macos`, `windows` and unspecified `desktop` after verifying the grant.
+   Operators should use the existing bounded call baseline.
    Never log request bodies, authorization headers, codes, tickets or tokens.

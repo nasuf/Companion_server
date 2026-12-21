@@ -6,8 +6,18 @@ from datetime import UTC, datetime
 from zoneinfo import ZoneInfo
 
 from app.services.chat import context_policy
+from app.services.chat.live_dialogue import (
+    clip_dialogue,
+    display_line,
+    recent_reference,
+    revision,
+    voice_row,
+)
 from app.services.chat.message_utils import (
-    is_offering_received_notice, last_user_turns, message_field, group_dialogue_turns,
+    group_dialogue_turns,
+    is_offering_received_notice,
+    last_user_turns,
+    message_field,
 )
 from app.services.memory.retrieval.context_selector import estimate_tokens
 
@@ -47,9 +57,10 @@ def render_dialogue(messages, *, turns=None, line_chars=context_policy.LINE_CHAR
     # the same grouping helper with a finite gap for extraction context.
     merged = []
     for group in group_dialogue_turns(rows):
-        text = "\n".join(str(message_field(row, 'content') or '') for row in group)
+        text = "\n".join(display_line(row) for row in group)
         merged.append({'role': message_field(group[-1], 'role'),
                        'content': ' '.join(text.split()),
+                       'keep_tail': any(voice_row(row) for row in group),
                        'createdAt': message_field(group[-1], 'createdAt')})
     window = last_user_turns(merged, rounds, lambda row: row['role'])
     truncated = len(window) < len(merged) or len(messages or []) > 200
@@ -58,7 +69,12 @@ def render_dialogue(messages, *, turns=None, line_chars=context_policy.LINE_CHAR
         text = row['content']
         if len(text) > line_chars:
             truncated = True
-            text = ('…' + text[-line_chars:]) if row['role'] == 'assistant' else (text[:line_chars] + '…')
+            if row['role'] == 'assistant':
+                text = '…' + text[-line_chars:]
+            elif row['keep_tail'] or revision(text):
+                text = clip_dialogue(text, line_chars)
+            else:
+                text = text[:line_chars] + '…'
         line = _timestamp(row['createdAt']) + ('AI' if row['role'] == 'assistant' else '用户') + ': ' + text
         lines.append((row['role'], line, text))
     selected = []
@@ -72,13 +88,23 @@ def render_dialogue(messages, *, turns=None, line_chars=context_policy.LINE_CHAR
                 role, line, text = item
                 prefix = line[:-len(text)] if text else line
                 room = max(0, limit - len(prefix) - 1)
-                clipped = ('…' + text[-room:]) if role == 'assistant' and room else (text[:room] + '…')
+                clipped = ('…' + text[-room:]) if role == 'assistant' and room else clip_dialogue(text, room)
                 selected.append((role, (prefix + clipped)[:limit], clipped))
             break
         selected.append(item)
         used += extra
     selected.reverse()
     text = '\n'.join(x[1] for x in selected) or '（无）'
+    if purpose == "tier" and rounds and truncated:
+        fact = recent_reference(rows, text)
+        if fact and len(fact) + 1 < limit:
+            # Keep the newest whole utterances. Never upgrade a user quote to
+            # system instructions or change the saved text/recording sources.
+            while len(selected) > 1 and len(fact) + 1 + len(text) > limit:
+                selected.pop(0)
+                text = '\n'.join(x[1] for x in selected)
+            if len(fact) + 1 + len(text) <= limit:
+                text = fact + "\n" + text
     metrics = {'effective_rounds': rounds, 'injected_rounds': sum(x[0] == 'user' for x in selected),
                'injected_lines': len(selected), 'injected_tokens_estimate': estimate_tokens(text) if selected else 0,
                'token_basis': 'context_selector heuristic; not provider billable tokens',

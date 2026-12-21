@@ -8,6 +8,7 @@ It deliberately has no checkpoint or replay implementation.
 from __future__ import annotations
 
 from app.services.chat.memory_usage import submit_memory_usage
+from app.services.chat.live_dialogue import author_words, current_evidence, current_memories, voice_row
 from app.services.memory.retrieval.live_check import keep_live_memories
 from app.services.chat import reply_repetition, token_budget
 from app.services.chat.reply_repetition import review as repetition_review
@@ -22,6 +23,9 @@ async def load_turn(ctx):
     from app.services.chat import context_policy
     from app.services.memory.recording.chat_sources import interrupted_voice_reply
 
+    from app.services.realtime_voice.lock import wait_for_transcripts
+
+    drain = await wait_for_transcripts(ctx.conversation_id)
     ctx.history_fetch_limit = context_policy.history_fetch_limit(
         context_policy.current().main_history_tokens
     )
@@ -39,6 +43,8 @@ async def load_turn(ctx):
             "id": getattr(m, "id", None),
             "role": m.role,
             "metadata": m.metadata if isinstance(m.metadata, dict) else None,
+            **({"evidence_text": author_words(m)} if isinstance(m.metadata, dict)
+               and (m.metadata.get("attachments") or m.metadata.get("link_card")) else {}),
             "content": services.render_message_content_for_prompt(
                 m.content, m.metadata if isinstance(m.metadata, dict) else None
             ),
@@ -57,6 +63,10 @@ async def load_turn(ctx):
         user_message_id=ctx.user_message_id,
         reply_context=ctx.reply_context,
     )
+    ctx.response_diagnostics["channel_handoff"] = {
+        "transcript_drain": drain,
+        "history_voice_rows": sum(voice_row(message) for message in ctx.messages_dicts),
+    }
     ctx.current_turn_ids = services._current_turn_message_ids(
         ctx.reply_context, ctx.user_message_id
     )
@@ -1199,6 +1209,21 @@ async def prepare_reply(ctx):
     ctx.classified_memories = await keep_live_memories(
         ctx.classified_memories, user_id=ctx.user_id, workspace_id=ctx.workspace_id,
         diagnostics=ctx.response_diagnostics,
+    )
+    # One selection for the tier prompt, main prompt and usage receipts.
+    # Keep explicit historical questions free to recover the prior version.
+    focus = current_evidence(
+        ctx.messages_dicts, now=getattr(getattr(ctx, "turn_clock", None), "now", None),
+        historical=ctx.response_diagnostics.get("temporal_context", {}).get("query", {})
+        .get("operation", {}).get("type") == "as_of",
+    )
+    before = len(ctx.classified_memories or [])
+    ctx.classified_memories = current_memories(focus, ctx.classified_memories)
+    ctx.l3_memories = current_memories(focus, ctx.l3_memories)
+    ctx.time_memories = current_memories(focus, getattr(ctx, "time_memories", None))
+    ctx.response_diagnostics.setdefault("channel_handoff", {}).update(
+        corrections=len(focus.changes), historical=focus.historical,
+        stale_suppressed=before - len(ctx.classified_memories or []),
     )
     lap("memory_live_check")
     selected_ids = [getattr(m, "id", "") for m in ctx.classified_memories or []]

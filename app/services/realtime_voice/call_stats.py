@@ -8,12 +8,14 @@
 - 轮次: 用户说完到第一声音频的耗时 (首音延迟), 打断、客户端打断、复读检测、工具调用;
 - 环境: 平台、模型、VAD 门槛与静音时长、麦克风电平。
 
-只存计数、耗时和分位数, 不存任何通话原文。某项从没发生过就记 null, 后台显示"未采集",
-不当作 0。
+只存计数、耗时和分位数，不存通话原文。已启用的事件计数可以是 0。旧通话没有采集的字段为 null。
+挂断后的提取完成回执仅更新原通话的统计，未收到回执时保留未确认状态。
 """
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 import time
@@ -24,9 +26,20 @@ from uuid import uuid4
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 # 单通电话最多记这么多个样本, 防一通很长的电话把一行撑得很大
 _MAX_SAMPLES = 500
+# Closed vocabulary shared with the read-side allowlist. No message identifiers,
+# utterances, model notes, exception bodies or dynamic keys enter this block.
+_COUNTERS = (
+    "history_text", "history_voice", "sync_text", "sync_media", "sync_failed", "sync_skipped",
+    "corrections", "stale_suppressed", "retrieval_late",
+    "final_received", "final_saved", "final_failed", "final_drained", "drain_timeout",
+    "echo_rejected", "assistant_saved", "assistant_failed",
+    "extraction_started", "extraction_ok", "extraction_failed", "extraction_retries",
+    "extraction_noise", "extraction_disabled", "extraction_exhausted",
+)
+_RECEIPT_GRACE_SECONDS = 15 * 60
 
 
 def _bounded_append(values: list[int], value: float) -> None:
@@ -65,6 +78,47 @@ class CallStats:
     tool_calls: int = 0
     _turn_ended_at: float | None = None
 
+    _continuity: dict[str, int] = field(default_factory=dict, init=False)
+    _extract_started: float | None = field(default=None, init=False)
+    _extract_ms: list[int] = field(default_factory=list, init=False)
+    _finished: bool = field(default=False, init=False)
+    _stored_id: str | None = field(default=None, init=False)
+
+    def ensure_continuity(self) -> None:
+        """Enable collection explicitly. Legacy rows and uninstrumented calls stay unknown."""
+        if not self._continuity:
+            self._continuity = dict.fromkeys(_COUNTERS, 0)
+
+    def continuity(self, key: str, count: int = 1) -> None:
+        if key not in _COUNTERS or type(count) is not int or count < 0 or self._finished:
+            return
+        self.ensure_continuity()
+        self._continuity[key] += count
+        # One serial memory worker per call. Time each completed attempt separately.
+        if key == "extraction_started":
+            self._extract_started = time.monotonic()
+        elif key in ("extraction_ok", "extraction_failed") and self._extract_started is not None:
+            _bounded_append(self._extract_ms, (time.monotonic() - self._extract_started) * 1000)
+            self._extract_started = None
+
+    def _snapshot(self) -> dict | None:
+        if not self._continuity:
+            return None
+        return {
+            **self._continuity,
+            "extraction_finished": self._finished,
+            "extraction_ms": percentiles(self._extract_ms),
+        }
+
+    def extraction_done(self) -> None:
+        """The last worker has stopped. Never wait for diagnostics on the audio path."""
+        if self._finished:
+            return
+        self._finished = True
+        if self._stored_id is not None:
+            from app.services.runtime.tasks import fire_background
+            fire_background(_update_receipt(self._stored_id, self._snapshot()))
+
     # ── 由 bridge 和端点在通话中调用 ─────────────────────────────────────
     def retrieval(self, elapsed_s: float, *, timed_out: bool = False) -> None:
         """一次预取检索的耗时 (bridge 计); 超时也计耗时。"""
@@ -100,6 +154,7 @@ class CallStats:
         rejected = sum(c - s for c, s in zip(self.candidates, self.selected)) if self.candidates else None
         return {
             "schema_version": SCHEMA_VERSION,
+            "continuity": self._snapshot(),
             "environment": {"platform": self.platform, "model": self.model,
                             "vad_threshold": self.vad_threshold, "silence_ms": self.silence_ms, "mic": mic},
             "turns": {"answered": turns, "speech_segments": speech_turns, "echo_dropped": echo_dropped,
@@ -125,22 +180,90 @@ class CallStats:
 async def persist(stats: CallStats, summary: dict[str, Any], *, user_id: str, workspace_id: str | None,
                   conversation_id: str, agent_id: str) -> None:
     """落一行; 失败只记日志, 绝不影响通话收尾。"""
-    import json
-
     from app.db import db
 
     ended = datetime.now(UTC)
+    call_id = str(uuid4())
+    snapshot = stats._snapshot()
     try:
         await db.execute_raw(
             """INSERT INTO realtime_call_sessions(id,user_id,workspace_id,conversation_id,agent_id,platform,model,
                  started_at,ended_at,duration_s,stats)
                VALUES($1,$2,$3,$4,$5,$6,$7,$8::timestamptz,$9::timestamptz,$10,$11::jsonb)""",
-            str(uuid4()), user_id, workspace_id, conversation_id, agent_id, stats.platform, stats.model,
+            call_id, user_id, workspace_id, conversation_id, agent_id, stats.platform, stats.model,
             stats.started_at.isoformat(), ended.isoformat(),
-            round((ended - stats.started_at).total_seconds(), 1), json.dumps(summary),
+            round((ended - stats.started_at).total_seconds(), 1),
+            json.dumps({**summary, "continuity": snapshot}),
         )
-    except Exception as exc:
+        if snapshot and not snapshot["extraction_finished"]:
+            stats._stored_id = call_id
+            if stats._finished:  # The extraction worker completed during INSERT.
+                await _update_receipt(call_id, stats._snapshot())
+    except Exception as exc:  # noqa: BLE001 - diagnostics must not break hang-up
         logger.warning("[realtime-voice] call stats not stored: %s", type(exc).__name__)
+
+
+async def _update_receipt(call_id: str, snapshot: dict | None) -> None:
+    """Update only our own random session ID. A deleted row must stay deleted."""
+    from app.db import db
+
+    try:
+        async with asyncio.timeout(3):
+            await db.execute_raw(
+                """UPDATE realtime_call_sessions
+                   SET stats = jsonb_set(stats, '{continuity}', $2::jsonb)
+                   WHERE id=$1 AND stats->'continuity'->>'extraction_finished'='false'""",
+                call_id, json.dumps(snapshot),
+            )
+    except Exception as exc:  # noqa: BLE001 - missing receipt stays unconfirmed on the dashboard
+        logger.warning("[realtime-voice] extraction metrics not updated: %s", type(exc).__name__)
+
+
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
+def _percentile_block(raw: Any) -> dict | None:
+    if not isinstance(raw, dict) or not _count(raw.get("n")):
+        return None
+    fields = {k: _count(raw.get(k)) for k in ("p50", "p90", "max", "n")}
+    return fields if None not in fields.values() else None
+
+
+def _injection(raw: Any) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    return {**{k: _count(raw.get(k)) for k in ("replies", "replies_with_memories", "small_talk_skipped")},
+            "lines": _percentile_block(raw.get("lines"))}
+
+
+def _continuity(raw: Any, ended_at: datetime | str, now: datetime) -> dict | None:
+    # Missing or damaged telemetry is not an all-zero run. All v2 producers
+    # record a complete set, and old recordings have no v2 block at all.
+    if not isinstance(raw, dict) or type(raw.get("extraction_finished")) is not bool:
+        return None
+    counters = {k: _count(raw.get(k)) for k in _COUNTERS}
+    if None in counters.values():
+        return None
+    if not raw["extraction_finished"]:
+        # Prisma raw TIMESTAMPTZ values can arrive as ISO strings.
+        ended = datetime.fromisoformat(ended_at) if isinstance(ended_at, str) else ended_at
+        ended = ended if ended.tzinfo else ended.replace(tzinfo=UTC)
+        overdue = (now - ended).total_seconds() >= _RECEIPT_GRACE_SECONDS
+        state = "unconfirmed" if overdue else "pending"
+    elif counters["extraction_disabled"]:
+        state = "disabled"
+    elif counters["extraction_exhausted"]:
+        state = "exhausted"
+    elif counters["extraction_started"] != counters["extraction_ok"] + counters["extraction_failed"]:
+        state = "incomplete"
+    elif not counters["extraction_started"]:
+        state = "not_run"
+    elif counters["extraction_failed"]:
+        state = "retried" if counters["extraction_ok"] else "failed"
+    else:
+        state = "completed"
+    return {**counters, "extraction_state": state, "extraction_ms": _percentile_block(raw.get("extraction_ms"))}
 
 
 _MAX_WINDOW_DAYS = 90
@@ -153,43 +276,53 @@ async def baseline(*, user_id: str | None = None, days: int = 7, limit: int = 50
 
     days = max(1, min(days, _MAX_WINDOW_DAYS))
     limit = max(1, min(limit, 200))
-    since = datetime.now(UTC) - timedelta(days=days)
+    now = datetime.now(UTC)
+    since = now - timedelta(days=days)
     params: list = [since.isoformat()]
     scope = ""
     if user_id:
         params.append(user_id)
         scope = " AND user_id = $2"
     rows = await db.query_raw(
-        f"""SELECT id, platform, model, started_at, duration_s, stats
+        f"""SELECT id, platform, model, started_at, ended_at, duration_s, stats
             FROM realtime_call_sessions
             WHERE started_at >= ($1::timestamptz) {scope}
-            ORDER BY started_at DESC LIMIT {_MAX_CALLS}""",
+            ORDER BY started_at DESC, id DESC LIMIT {_MAX_CALLS + 1}""",
         *params,
     )
     merged: dict[str, list[int]] = {"first_audio_ms": [], "retrieval_ms": [], "injected": []}
     calls = []
-    for row in rows:
+    sampled = rows[:_MAX_CALLS]
+    for row in sampled:
         stats = row["stats"] if isinstance(row["stats"], dict) else {}
         for key, bucket in merged.items():
-            if len(bucket) < _MAX_CALLS * 4:
-                bucket.extend((stats.get("samples") or {}).get(key) or [])
+            samples = stats.get("samples")
+            values = samples.get(key) if isinstance(samples, dict) else None
+            if isinstance(values, list):
+                remaining = _MAX_CALLS * 4 - len(bucket)
+                bucket.extend(n for n in values[:min(_MAX_SAMPLES, remaining)] if _count(n) is not None)
         if len(calls) < limit:
-            retr = stats.get("retrieval") or {}
+            retr = stats["retrieval"] if isinstance(stats.get("retrieval"), dict) else {}
+            turns = stats["turns"] if isinstance(stats.get("turns"), dict) else {}
             calls.append({
                 "id": row["id"], "platform": row["platform"], "model": row["model"],
                 "started_at": row["started_at"].isoformat() if hasattr(row["started_at"], "isoformat")
                 else str(row["started_at"]),
                 "duration_s": row["duration_s"],
-                "turns": (stats.get("turns") or {}).get("answered"),
-                "first_audio_ms": stats.get("first_audio_ms"),
-                "retrieval_count": retr.get("count"), "retrieval_timeouts": retr.get("timeouts"),
-                "rejected_total": retr.get("rejected_total"),
-                "injection": stats.get("injection"),
+                "turns": _count(turns.get("answered")),
+                "first_audio_ms": _percentile_block(stats.get("first_audio_ms")),
+                "retrieval_count": _count(retr.get("count")), "retrieval_timeouts": _count(retr.get("timeouts")),
+                "rejected_total": _count(retr.get("rejected_total")),
+                "injection": _injection(stats.get("injection")),
+                "continuity": _continuity(stats.get("continuity"), row["ended_at"], now),
             })
     return {
         "scope": {"user_id": user_id},
         "window": {"days": days, "since": since.isoformat()},
-        "call_count": len(rows),
+        "call_count": len(sampled),
+        "call_limit_reached": len(rows) > _MAX_CALLS,
+        "sample_limit_per_metric": _MAX_CALLS * 4,
+        "receipt_grace_seconds": _RECEIPT_GRACE_SECONDS,
         "baseline": {key: percentiles(values) for key, values in merged.items()},
         "calls": calls,
         "sampled_at": datetime.now(UTC).isoformat(),

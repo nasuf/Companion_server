@@ -20,7 +20,8 @@ from app.services.memory.storage.entity_repo import (
     record_preferences_for_memory,
     record_topics_for_memory,
 )
-from app.services.memory.recording.call_noise import CALL_CHANNEL, call_noise
+from app.services.memory.recording.call_noise import SourceChannel, call_noise, uses_call_source
+from app.services.memory.recording.outcomes import active_checkpoint
 from app.services.memory.recording.extraction import extract_memories
 from app.services.memory.recording.filter import should_extract_memory
 from app.services.memory.recording.pre_filter import (
@@ -258,7 +259,7 @@ async def process_memory_pipeline(user_id: str, new_conversation: str, *,
     context_conversation: str = "", statement_time: datetime | None = None,
     side: Side = "user", workspace_id: str | None = None,
     evidence_message_ids: list[str] | None = None, evidence_conversation_id: str | None = None,
-    prev_ai_line: str | None = None, source_channel: str | None = None) -> list[str]:
+    prev_ai_line: str | None = None, source_channel: SourceChannel = None) -> list[str]:
     kwargs = dict(user_id=user_id, new_conversation=new_conversation,
         context_conversation=context_conversation, statement_time=statement_time, side=side,
         workspace_id=workspace_id, evidence_message_ids=evidence_message_ids,
@@ -295,7 +296,7 @@ async def _process_memory_pipeline(
     evidence_message_ids: list[str] | None = None,
     evidence_conversation_id: str | None = None,
     prev_ai_line: str | None = None,
-    source_channel: str | None = None,
+    source_channel: SourceChannel = None,
     _durable_batch: dict | None = None,
 ) -> list[str]:
     """Run the full memory extraction and storage pipeline for one side.
@@ -436,10 +437,20 @@ async def _process_memory_pipeline(
                     await record_skip(write_token, fingerprint({'policy_skip': mem}))
             write_phase = "preparing"
             content = mem.get("content", "")
-            if source_channel == CALL_CHANNEL and (noise := call_noise(side, content)):
+            previous = (_durable_batch or {}).get("_prior_inputs", {}).get(fact_index)
+            if previous is not None:
+                # Preserve the policy decision of an already committed fact
+                # across the change from batch to per-source channel checks.
+                from app.services.memory.recording.receipts import fingerprint
+                filter_call = previous == fingerprint({"policy_skip": mem})
+            else:
+                filter_call = uses_call_source(source_channel, mem.get("source_indices"))
+            if filter_call and (noise := call_noise(side, content)):
                 # VOICE01.04: 通话本身的状态、提问和此刻状态不是事实
                 logger.info(f"[MEM-{side}] skipped call noise ({noise}), content_len={len(content)}")
                 await skip_fact()
+                if (checkpoint := active_checkpoint()) is not None:
+                    checkpoint.skipped += 1
                 continue
             from app.services.persona_grounding import generated_stable_self_claim
             if side == "ai" and generated_stable_self_claim(content):

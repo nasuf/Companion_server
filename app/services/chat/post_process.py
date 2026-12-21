@@ -31,6 +31,7 @@ from app.services.interaction.boundary import (
     check_positive_recovery,
     get_patience,
 )
+from app.services.memory.recording.call_noise import call_sources
 from app.services.memory.recording.pipeline import (
     MemoryExtractionError,
     process_memory_pipeline,
@@ -38,7 +39,7 @@ from app.services.memory.recording.pipeline import (
 from app.services.memory.recording.watermark import (
     MessageProgress, get_watermark, includes, progress_time, set_watermark,
 )
-from app.services.memory.recording.outcomes import MemoryProgressError, MemorySideOutcome
+from app.services.memory.recording.outcomes import MemoryProgressError, MemorySideOutcome, checkpoint_matches
 from app.services.runtime.distributed_lock import (
     DistributedLockNotAcquired,
     DistributedLockUnavailable,
@@ -103,6 +104,7 @@ async def _resolve_workspace_id_for_conversation(
         raise MemoryProgressError("scope_unavailable") from exc
     actual = getattr(conv, "workspaceId", None)
     if (conv is None or getattr(conv, "isDeleted", False)
+            or not checkpoint_matches(getattr(conv, "executionGeneration", None), getattr(conv, "agentId", None))
             or getattr(conv, "userId", None) != user_id
             or not isinstance(actual, str) or not actual
             or (workspace_id is not None and actual != workspace_id)):
@@ -424,6 +426,36 @@ async def _fetch_new_side_messages(
     return sorted(by_id.values(), key=lambda row: (_parse_ts(row), row['id']))[:_WATERMARK_BACKLOG_LIMIT + 1]
 
 
+async def _include_late_sources(
+    backlog: list[dict], recent: list[dict], *, conversation_id: str,
+    user_id: str, workspace_id: str | None, side: str, target_role: str,
+    wm: MessageProgress | datetime,
+) -> list[dict]:
+    """The first text turn and voice checkpoint can finish in either order.
+
+    The rotating audit deliberately starts at the first admission timestamp.
+    Recover only explicit same-conversation IDs behind the cursor. Completed/blocked
+    sources stay terminal and older history is never swept into extraction.
+    """
+    by_id = {m["id"]: m for m in backlog}
+    late = [m for m in recent if m.get("_explicit_source") and m["role"] == target_role
+            and m["id"] not in by_id and includes(wm, _parse_ts(m), m["id"])]
+    if not late:
+        return backlog
+    try:
+        terminal = await db.query_raw("""
+            SELECT s.message_id FROM memory_extraction_sources s
+            JOIN memory_extraction_batches b ON b.id=s.batch_id AND b.side=s.side
+            WHERE s.message_id=ANY($1::text[]) AND s.side=$2 AND b.conversation_id=$3
+              AND b.user_id=$4 AND b.workspace_id=$5 AND b.status IN ('completed','blocked')
+            LIMIT 100""", [m["id"] for m in late], side, conversation_id, user_id, workspace_id)
+    except Exception as exc:
+        raise MemoryProgressError("backlog_unavailable") from exc
+    done = {r["message_id"] for r in terminal}
+    by_id.update((m["id"], m) for m in late if m["id"] not in done)
+    return sorted(by_id.values(), key=lambda m: (_parse_ts(m), m["id"]))
+
+
 async def _pipeline_with_watermark(
     user_id: str,
     recent: list[dict],
@@ -457,6 +489,8 @@ async def _pipeline_with_watermark(
         # whole history would re-extract an entire old conversation.
         db_backlog = await _fetch_new_side_messages(conversation_id, wm, target_role)
         if db_backlog is not None:
+            db_backlog = await _include_late_sources(db_backlog, recent, conversation_id=conversation_id,
+                user_id=user_id, workspace_id=workspace_id, side=side, target_role=target_role, wm=wm)
             has_more = len(db_backlog) > _WATERMARK_BACKLOG_LIMIT
             partial_cohort = has_more and (
                 _parse_ts(db_backlog[_WATERMARK_BACKLOG_LIMIT - 1])
@@ -560,7 +594,7 @@ async def _pipeline_with_watermark(
             prev_ai_line=_ai_line_before(
                 recent, new_target_msgs[0] if new_target_msgs else None
             ),
-            source_channel=_shared_channel(new_target_msgs),
+            source_channel=call_sources(new_target_msgs) or _shared_channel(new_target_msgs),
         )
     except MemoryExtractionError as exc:
         return outcome("disabled" if exc.kind == "prompt_disabled" else "failed", exc.kind,

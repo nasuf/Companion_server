@@ -16,6 +16,8 @@ from uuid import uuid4
 
 from app.db import db
 from app.services.memory.evidence import snapshot_message_sources
+from app.services.memory.recording.call_noise import call_sources
+from app.services.memory.recording.outcomes import checkpoint_matches
 from app.services.runtime.execution_scope import (
     ExecutionScope,
     bind_conversation_scope,
@@ -387,7 +389,7 @@ async def _inputs(batch, *, database=None, lock=False):
         raise MemoryReceiptError("memory_plan_source_changed") from exc
     if _source_records(origins) != batch["sources"]:
         raise MemoryReceiptError("memory_plan_source_changed")
-    return ids, text
+    return ids, text, call_sources([by_id[i] for i in ids])
 
 
 async def _load_batch(bid, scope):
@@ -499,7 +501,21 @@ async def _execute_batch(bid, scope, execute, kwargs):
     if batch["status"] != "processing" and batch["status"] != "preparing":
         raise MemoryReceiptError("memory_plan_invalid")
     try:
-        ids, text = await _inputs(batch)
+        # A pending/partially-erased plan can contain different sources from
+        # the request that resumed it. Bind channels in the plan's own order.
+        ids, text, channel = await _inputs(batch)
+        kwargs = {**kwargs, "source_channel": channel}
+        if batch["extraction"] is not None:
+            # An older worker may have committed one fact before failing the
+            # next. Its write/skip decision is immutable even if a newer call
+            # filter would disagree. The ordinary transaction guards still
+            # recheck the scope, input hash, source versions and erasure epoch.
+            previous = await db.query_raw(
+                """SELECT fact_index,input_hash FROM memory_write_receipts
+                   WHERE batch_id=$1 AND piece_index=-1 AND status IN ('written','skipped')
+                   ORDER BY fact_index LIMIT $2""", bid, MAX_FACTS,
+            )
+            batch["_prior_inputs"] = {r["fact_index"]: r["input_hash"] for r in previous}
         stored = await execute(
             user_id=scope.owner_user_id,
             workspace_id=scope.workspace_id,
@@ -593,7 +609,8 @@ async def record_policy_skips(*, user_id, workspace_id, conversation_id, side, m
     if not message_ids or len(message_ids) > 100 or side not in {"user", "ai"}:
         raise MemoryReceiptError("memory_plan_invalid")
     scope = await bind_conversation_scope(actor_user_id=user_id, conversation_id=conversation_id)
-    if scope.workspace_id != workspace_id:
+    if (scope.workspace_id != workspace_id
+            or not checkpoint_matches(scope.conversation_generation, scope.agent_id)):
         raise ExecutionScopeExpired()
     async with db.tx() as tx:
         if await _read_scope(tx, user_id, conversation_id, lock=True) != scope:
@@ -655,7 +672,8 @@ async def process(
     scope = await bind_conversation_scope(
         actor_user_id=user_id, conversation_id=evidence_conversation_id
     )
-    if scope.workspace_id != workspace_id:
+    if (scope.workspace_id != workspace_id
+            or not checkpoint_matches(scope.conversation_generation, scope.agent_id)):
         raise ExecutionScopeExpired()
     # One side is serialized by the existing conversation job lock. Bound this
     # recovery pass even for a legacy/test caller that bypasses that lock.
