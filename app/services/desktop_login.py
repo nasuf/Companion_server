@@ -1,16 +1,16 @@
-"""Ephemeral, voice-only Mac pairing. The QR never contains a bearer credential.
+"""Ephemeral, voice-only desktop pairing. The QR never contains a bearer credential.
 
-Only phone approval replaces a user's slot. The Mac can redeem that approval
+Only phone approval replaces a user's slot. The desktop can redeem that approval
 once, and cannot restore it after revocation or a subsequent approval.
 """
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import hashlib
 import json
 import math
 import secrets
 import time
+from contextlib import asynccontextmanager
 
 from fastapi import HTTPException
 from redis.asyncio import Redis
@@ -18,13 +18,17 @@ from redis.exceptions import WatchError
 
 from app.db import db
 from app.redis_client import get_redis
+from app.services.agent_avatars import FEMALE_AVATAR_KEYS, MALE_AVATAR_KEYS
 from app.services.authenticity import chat_block
 from app.services.identity import realname
 from app.services.realtime_voice.feature_gate import is_voice_call_enabled
 from app.services.runtime import ws_auth
 
-
-DEVICE = "伴生桌面 · Mac"
+_DEVICES = {"mac": "伴生桌面 · Mac", "windows": "伴生桌面 · Windows"}
+# Keep the non-contiguous artwork numbers, including F22 and M25–M27.
+_AVATARS = {key: prefix + key[-2:] for prefix, keys in (
+    ("F", FEMALE_AVATAR_KEYS), ("M", MALE_AVATAR_KEYS)
+) for key in keys}
 PAIR_SECONDS = 120
 DEVICE_SECONDS = 24 * 3600
 # A single deployment-local account digest. Never match a nickname, phone or
@@ -42,7 +46,8 @@ _TARGET = """
 SELECT c.id AS conversation_id, a.id AS agent_id, w.id AS workspace_id, u.role AS owner_role,
        u.execution_generation AS user_generation, a.execution_generation AS agent_generation,
        w.execution_generation AS workspace_generation, c.execution_generation AS conversation_generation,
-       COALESCE(NULLIF(TRIM(a.nickname),''), NULLIF(TRIM(a.name),''), '伴生') AS agent_name
+       COALESCE(NULLIF(TRIM(a.nickname),''), NULLIF(TRIM(a.name),''), '伴生') AS agent_name,
+       a.avatar_key
 FROM users u
 JOIN chat_workspaces w ON w.user_id=u.id AND w.status='active' AND w.archived_at IS NULL
 JOIN ai_agents a ON a.id=w.agent_id AND a.user_id=u.id AND a.status='active' AND a.archived_at IS NULL
@@ -56,13 +61,21 @@ LIMIT 1
 """
 
 
-async def _target(user_id: str, conversation_id: str | None = None) -> dict | None:
+async def _load_target(user_id: str, conversation_id: str | None) -> tuple[dict | None, str | None]:
     rows = await db.query_raw(_TARGET, user_id, conversation_id)
     if not rows:
-        return None
-    row = rows[0]
+        return None, None
+    row = dict(rows[0])
     row["agent_name"] = row["agent_name"][:80]
-    return row
+    # Appearance is read live during exchange and never saved into the Redis
+    # ownership snapshot. Existing signed-in grants survive this upgrade.
+    avatar_key = row.pop("avatar_key", None)
+    return row, _AVATARS.get(avatar_key)
+
+
+async def _target(user_id: str, conversation_id: str | None = None) -> dict | None:
+    target, _ = await _load_target(user_id, conversation_id)
+    return target
 
 
 def _digest(value: str) -> str:
@@ -109,10 +122,18 @@ def _unauthorized() -> HTTPException:
     return HTTPException(401, "授权已失效，请重新扫码")
 
 
-async def _valid_owner(uid: str, target: dict) -> bool:
-    current = await _target(uid, target["conversation_id"])
+async def _verified_appearance(uid: str, target: dict) -> dict | None:
+    current, avatar = await _load_target(uid, target["conversation_id"])
     # Renaming the same character during an active session is harmless.
-    return current is not None and (current | {"agent_name": target["agent_name"]}) == target
+    if current is None or (current | {"agent_name": target["agent_name"]}) != target:
+        return None
+    # UI hint only. Voice tickets below always carry the ordinary user role.
+    return {"avatar_code": avatar, "is_admin": current["owner_role"] == "admin",
+            "agent_name": current["agent_name"], "conversation_id": current["conversation_id"]}
+
+
+async def _valid_owner(uid: str, target: dict) -> bool:
+    return await _verified_appearance(uid, target) is not None
 
 
 async def desktop_session_active(user_id: str, desktop_id: str, conversation_id: str,
@@ -128,7 +149,7 @@ async def desktop_session_active(user_id: str, desktop_id: str, conversation_id:
                     and grant["target"]["conversation_id"] == conversation_id and _remaining(grant)
                     and await desktop_allowed(client, user_id, grant["target"]["owner_role"])
                     and (not verify_owner or await _valid_owner(user_id, grant["target"])))
-    except Exception:
+    except Exception:  # noqa: BLE001 - a failed authorization check must stop the active stream
         return False
 
 
@@ -141,11 +162,11 @@ class Pairing:
         if await self.redis.eval(_RATE, 1, key) > per_minute:
             raise HTTPException(429, "操作过于频繁，请稍后重试", headers={"Retry-After": "60"})
 
-    async def start(self) -> dict:
+    async def start(self, platform: str = "mac") -> dict:
         sid = secrets.token_urlsafe(24)
         secret = secrets.token_urlsafe(32)
         code = f"{secrets.randbelow(1_000_000):06d}"
-        pair = {"proof": _digest(secret), "code": code, "status": "pending",
+        pair = {"proof": _digest(secret), "code": code, "status": "pending", "platform": platform,
                 "exp": time.time() + PAIR_SECONDS}
         if not await self.redis.set(_pair(sid), json.dumps(pair), ex=PAIR_SECONDS, nx=True):
             raise HTTPException(503, "请重新获取二维码")
@@ -197,7 +218,7 @@ class Pairing:
                        keepttl=True)
         elif target != pair["target"]:
             raise _changed()
-        return {"device_name": DEVICE, "agent_name": target["agent_name"],
+        return {"device_name": _DEVICES[pair.get("platform", "mac")], "agent_name": target["agent_name"],
                 "code": pair["code"], "expires_in": _remaining(pair)}
 
     async def approve(self, sid: str, uid: str, code: str, expires: float) -> None:
@@ -213,7 +234,8 @@ class Pairing:
         if until <= time.time():
             raise _unauthorized()
         device_id = secrets.token_urlsafe(24)
-        grant = {"device_id": device_id, "target": pair["target"], "exp": min(until, pair["exp"])}
+        grant = {"device_id": device_id, "target": pair["target"], "exp": min(until, pair["exp"]),
+                 "platform": pair.get("platform", "mac")}
         async with self._transition(sid, pair, uid) as (tx, previous):
             if previous and previous.get("token_hash"):
                 tx.delete(_lookup(previous["token_hash"]))
@@ -241,7 +263,8 @@ class Pairing:
         if pair["status"] != "approved":
             return {"status": pair["status"]}
         uid, target = pair["uid"], pair["target"]
-        if not await _valid_owner(uid, target):
+        appearance = await _verified_appearance(uid, target)
+        if appearance is None:
             raise _stale()
         await _require_access(self.redis, uid, target["owner_role"])
         token = secrets.token_urlsafe(32)
@@ -254,8 +277,7 @@ class Pairing:
             tx.set(_slot(uid), json.dumps(grant), pxat=deadline_ms)
             tx.set(_lookup(token_hash), uid, pxat=deadline_ms)
             tx.delete(_pair(sid))
-        return {"status": "approved", "device_token": token, "conversation_id": target["conversation_id"],
-                "agent_name": target["agent_name"], "expires_in": _remaining(grant)}
+        return {"status": "approved", "device_token": token, "expires_in": _remaining(grant), **appearance}
 
     async def active(self, uid: str) -> dict:
         raw = await self.redis.get(_slot(uid))
@@ -264,7 +286,8 @@ class Pairing:
         grant = json.loads(raw)
         if not _remaining(grant) or not await _valid_owner(uid, grant["target"]):
             return {"active": False}
-        return {"active": True, "device_id": grant["device_id"], "device_name": DEVICE,
+        return {"active": True, "device_id": grant["device_id"],
+                "device_name": _DEVICES[grant.get("platform", "mac")],
                 "pending_exchange": not grant.get("token_hash"), "expires_in": _remaining(grant),
                 "agent_name": grant["target"]["agent_name"]}
 
@@ -307,11 +330,23 @@ class Pairing:
         uid, grant = await self._resolve(token)
         await self.revoke(uid, grant["device_id"])
 
-    async def ticket(self, token: str) -> dict:
+    async def _verified_grant(self, token: str) -> tuple[str, dict, dict]:
         uid, grant = await self._resolve(token)
-        if not await _valid_owner(uid, grant["target"]):
+        appearance = await _verified_appearance(uid, grant["target"])
+        if appearance is None:
             raise _unauthorized()
         await _require_access(self.redis, uid, grant["target"]["owner_role"])
+        return uid, grant, appearance
+
+    async def status(self, token: str) -> dict:
+        """Read the device's own display state without issuing tickets or renewing the grant."""
+        _, _, appearance = await self._verified_grant(token)
+        # Revocation or a new phone approval may have won during the SQL read.
+        await self._resolve(token)
+        return appearance
+
+    async def ticket(self, token: str) -> dict:
+        uid, grant, _ = await self._verified_grant(token)
         # Resolve the owner's actual verification policy from SQL. A desktop
         # ticket itself always has ordinary, non-administrative permissions.
         if await realname.chat_block_reason(uid) or await chat_block.is_blocked(uid, role="user"):

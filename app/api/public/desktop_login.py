@@ -1,8 +1,9 @@
-"""Pair a Mac with the signed-in phone user's current character, for voice only."""
+"""Pair a desktop with the signed-in phone user's current character, for voice only."""
 from __future__ import annotations
 
 import math
 import re
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -39,6 +40,11 @@ router = APIRouter(prefix="/auth/desktop", tags=["desktop login"], route_class=_
                    dependencies=[Depends(require_redis)])
 
 
+class Start(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    platform: Literal["mac", "windows"] = "mac"
+
+
 class Scan(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     session_id: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
@@ -57,7 +63,7 @@ class Revocation(BaseModel):
     device_id: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
 
 
-async def _phone(user: dict = Depends(require_user)) -> dict:
+async def _phone(user: Annotated[dict, Depends(require_user)]) -> dict:
     if user.get("role") not in ("user", "admin"):
         raise HTTPException(403, "账号角色不支持桌面语音")
     exp = user.get("exp")
@@ -66,7 +72,7 @@ async def _phone(user: dict = Depends(require_user)) -> dict:
     return user
 
 
-def _device(auth: HTTPAuthorizationCredentials | None = Depends(bearer_scheme)) -> str:
+def _device(auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)]) -> str:
     if auth is None or not re.fullmatch(r"[A-Za-z0-9_-]{43}", auth.credentials):
         raise HTTPException(401, "请重新扫码")
     return auth.credentials
@@ -82,42 +88,47 @@ async def _service(request: Request) -> Pairing:
     return service
 
 
+_Service = Annotated[Pairing, Depends(_service)]
+_PhoneUser = Annotated[dict, Depends(_phone)]
+_DeviceGrant = Annotated[str, Depends(_device)]
+
+
 @router.post("/start")
-async def start(service: Pairing = Depends(_service)):
-    return await service.start()
+async def start(service: _Service, data: Start | None = None):
+    return await service.start(data.platform if data else "mac")
 
 
 @router.post("/poll")
-async def poll(data: DesktopProof, service: Pairing = Depends(_service)):
+async def poll(data: DesktopProof, service: _Service):
     return await service.poll(data.session_id, data.poll_secret)
 
 
 @router.post("/cancel")
-async def cancel(data: DesktopProof, service: Pairing = Depends(_service)):
+async def cancel(data: DesktopProof, service: _Service):
     await service.cancel(data.session_id, data.poll_secret)
     return {"ok": True}
 
 
 @router.post("/inspect")
-async def inspect(data: Scan, user: dict = Depends(_phone), service: Pairing = Depends(_service)):
+async def inspect(data: Scan, user: _PhoneUser, service: _Service):
     return await service.inspect(data.session_id, user["sub"])
 
 
 @router.post("/approve")
-async def approve(data: Confirmation, user: dict = Depends(_phone), service: Pairing = Depends(_service)):
+async def approve(data: Confirmation, user: _PhoneUser, service: _Service):
     await service.limit("approval", user["sub"], 12)
     await service.approve(data.session_id, user["sub"], data.code, user["exp"])
     return {"ok": True}
 
 
 @router.post("/deny")
-async def deny(data: Scan, user: dict = Depends(_phone), service: Pairing = Depends(_service)):
+async def deny(data: Scan, user: _PhoneUser, service: _Service):
     await service.deny(data.session_id, user["sub"])
     return {"ok": True}
 
 
 @router.get("/active")
-async def active(user: dict = Depends(_phone), service: Pairing = Depends(_service)):
+async def active(user: _PhoneUser, service: _Service):
     result = await service.active(user["sub"])
     # Keep existing grants visible for revocation even after access is disabled.
     if not result["active"] and not await desktop_allowed(service.redis, user["sub"], user["role"]):
@@ -126,17 +137,22 @@ async def active(user: dict = Depends(_phone), service: Pairing = Depends(_servi
 
 
 @router.post("/revoke")
-async def revoke(data: Revocation, user: dict = Depends(_phone), service: Pairing = Depends(_service)):
+async def revoke(data: Revocation, user: _PhoneUser, service: _Service):
     await service.revoke(user["sub"], data.device_id)
     return {"ok": True}
 
 
 @router.post("/ticket")
-async def ticket(token: str = Depends(_device), service: Pairing = Depends(_service)):
+async def ticket(token: _DeviceGrant, service: _Service):
     return await service.ticket(token)
 
 
+@router.post("/status")
+async def status(token: _DeviceGrant, service: _Service):
+    return await service.status(token)
+
+
 @router.post("/logout")
-async def logout(token: str = Depends(_device), service: Pairing = Depends(_service)):
+async def logout(token: _DeviceGrant, service: _Service):
     await service.logout(token)
     return {"ok": True}

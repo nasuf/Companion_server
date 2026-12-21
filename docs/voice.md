@@ -96,27 +96,39 @@ chat (ASR) use `DASHSCOPE_ASR_*` and `CHAT_VOICE_*`; see `docs/FUN_ASR_FLASH.md`
 ## Desktop pairing
 
 Deploy the desktop login API and voice workers together before enabling the new
-mobile and macOS clients. The routes below use the existing API base and the
+mobile, macOS and Windows clients. The routes below use the existing API base and the
 same Redis as the voice workers. No database migration or prompt change is needed.
 
-1. The Mac calls POST `/auth/desktop/start`. It keeps the polling secret in
+1. The computer calls POST `/auth/desktop/start`. The optional `platform` field
+   accepts `mac` (the legacy default) or `windows`. It sets the phone's device
+   label only and never controls access. The computer keeps the polling secret in
    memory and encodes only `bansheng://desktop-login/<session_id>` in a QR.
    The request expires in 120 seconds. POST `/poll` and `/cancel` under the
    same prefix require both the ID and the separate secret in the JSON body.
 2. An authenticated phone calls POST `/inspect`, shows the current agent
    and six-digit comparison code, and explicitly calls `/approve` or `/deny`.
-   Approval replaces the prior device. Only the originating Mac may redeem
+   Approval replaces the prior device. Only the originating computer may redeem
    the result once. The resulting opaque credential expires at the earlier of
    the phone JWT deadline and 24 hours. Pairing does not sign into a full
    account or cancel an account-deletion request.
-3. The device bearer is accepted only by POST `/ticket` and `/logout`.
+3. Approved `/poll` replies include `conversation_id`, `agent_name`, `avatar_code`
+   and `is_admin` from the active account and character. The code preserves the
+   original artwork number (for example, `companion-female-06` maps to `F06`).
+   Use the logo for null or unknown codes. Show the local override control only
+   for a true administrator flag. This flag never changes a voice ticket's scope.
+4. The device bearer is accepted only by POST `/status`, `/ticket` and `/logout`.
+   A desktop can send `{}` to `/status` once a minute to refresh the four display
+   fields, without renewing its grant or consuming a ticket. Revocation, expiry,
+   a changed role or lost ownership returns 401. Loss of pilot eligibility returns
+   403. In either case, discard the local session and return to the logo.
+   Earlier server versions lack `/status` and the two new display fields.
    Only the voice socket reads the separate single-use desktop ticket namespace.
    The owner's actual role determines the existing real-name policy. Even a
    trial admin receives a user-only ticket for their own character. Account,
    relay blocking, desktop eligibility and concurrency checks still apply.
    The phone uses GET `/active` and POST `/revoke` with the displayed device ID.
    Replacing or revoking a grant invalidates unconsumed voice tickets as well.
-4. The voice worker checks the grant at handshake and again before ready.
+5. The voice worker checks the grant at handshake and again before ready.
    During calls it checks Redis every 3 seconds and rechecks SQL ownership and
    lifecycle generations every tenth check. A failed check ends the call.
    Existing call diagnostics mark these sessions as `desktop` based on the

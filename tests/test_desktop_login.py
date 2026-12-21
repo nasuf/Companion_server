@@ -2,27 +2,28 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-from pathlib import Path
 import re
 import shutil
 import sqlite3
-import subprocess
 import tempfile
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from fastapi import FastAPI
-from httpx import AsyncClient, ASGITransport
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from redis.exceptions import ConnectionError, WatchError
 
 from app.api import deps
 from app.api.public import desktop_login as api
 from app.services import desktop_login as pairing
+from app.services.agent_avatars import avatar_keys_for_gender
 from app.services.auth import create_jwt
 from app.services.runtime import ws_auth
 
@@ -41,10 +42,10 @@ async def redis():
         pytest.skip("install redis-server for local transactional QR tests")
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
         path = Path(tmp) / "cache.sock"
-        proc = subprocess.Popen(
-            [binary, "--port", "0", "--unixsocket", str(path), "--unixsocketperm", "700",
-             "--dir", tmp, "--save", "", "--appendonly", "no"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        proc = await asyncio.create_subprocess_exec(
+            binary, "--port", "0", "--unixsocket", str(path), "--unixsocketperm", "700",
+            "--dir", tmp, "--save", "", "--appendonly", "no",
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
         )
         try:
             async with Redis(unix_socket_path=str(path), decode_responses=True) as client:
@@ -54,8 +55,9 @@ async def redis():
                 await client.ping()
                 yield client
         finally:
-            proc.terminate()
-            proc.wait(timeout=5)
+            if proc.returncode is None:
+                proc.terminate()
+                await asyncio.wait_for(proc.wait(), timeout=5)
 
 
 class ScopeDB:
@@ -66,7 +68,7 @@ class ScopeDB:
         self.sql.row_factory = sqlite3.Row
         self.sql.executescript("""
             CREATE TABLE users(id,role,status,archived_at,deletion_requested_at,deletion_due_at,execution_generation);
-            CREATE TABLE ai_agents(id,user_id,status,archived_at,nickname,name,execution_generation);
+            CREATE TABLE ai_agents(id,user_id,status,archived_at,nickname,name,execution_generation,avatar_key);
             CREATE TABLE chat_workspaces(id,user_id,status,archived_at,agent_id,created_at,execution_generation);
             CREATE TABLE conversations(id,user_id,agent_id,workspace_id,archived_at,is_deleted,updated_at,execution_generation);
         """)
@@ -74,7 +76,8 @@ class ScopeDB:
 
     def add(self, uid, role="user"):
         self.sql.execute("INSERT INTO users VALUES(?,?,'active',NULL,NULL,NULL,'g1')", (uid, role))
-        self.sql.execute("INSERT INTO ai_agents VALUES(?,?,'active',NULL,'小伴','伴生','g2')", ("a"+uid, uid))
+        self.sql.execute("INSERT INTO ai_agents VALUES(?,?,'active',NULL,'小伴','伴生','g2','companion-female-06')",
+                         ("a"+uid, uid))
         self.sql.execute("INSERT INTO chat_workspaces VALUES(?,?,'active',NULL,?,0,'g3')", ("w"+uid, uid, "a"+uid))
         self.sql.execute("INSERT INTO conversations VALUES(?,?,?,?,NULL,false,0,'g4')",
                          ("c"+uid, uid, "a"+uid, "w"+uid))
@@ -146,7 +149,10 @@ async def test_private_desktop_pilot_never_grants_admin_rights(client):
     await h.redis.set(key, pairing._digest(uid), ex=60)
     device = (await h.post("poll", json=proof)).json()
     assert device["conversation_id"] == "c" + uid
+    assert device["is_admin"] is True
+    assert device["avatar_code"] == "F06"
     token = bearer(device["device_token"])
+    assert (await h.post("status", headers=token, json={})).json()["is_admin"] is True
     ticket = (await h.post("ticket", headers=token)).json()["ticket"]
     principal = await ws_auth.consume_ticket(ticket, device["conversation_id"], "voice")
     assert principal.role == "user" and principal.user_id == uid
@@ -156,13 +162,14 @@ async def test_private_desktop_pilot_never_grants_admin_rights(client):
     await h.redis.delete(key)
     assert not await pairing.desktop_session_active(uid, principal.desktop_id, "c"+uid)
     assert (await h.post("ticket", headers=token)).status_code == 403
+    assert (await h.post("status", headers=token)).status_code == 403
     assert (await h.get("active", headers=h.admin)).json()["active"]
     assert (await h.post("revoke", headers=h.admin, json={"device_id": principal.desktop_id})).status_code == 200
     assert (await h.get("active", headers=h.admin)).status_code == 403
 
 
-async def start(http):
-    response = await http.post("start", json={})
+async def start(http, **options):
+    response = await http.post("start", json=options)
     assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
     data = response.json()
     assert re.fullmatch("[a-zA-Z0-9_-]{32}", data["session_id"])
@@ -200,6 +207,7 @@ async def test_pairing_to_scoped_ticket_and_revoke(client):
     assert (await h.post("approve", json=confirm, headers=h.owner)).status_code == 409
     info = (await h.post("inspect", json=scan, headers=h.owner)).json()
     assert info["agent_name"] == "小伴" and info["code"] == confirm["code"]
+    assert info["device_name"] == "伴生桌面 · Mac"
     assert 0 < info["expires_in"] <= 120
     assert (await h.post("inspect", json=scan, headers=h.owner)).status_code == 200
     assert (await h.post("poll", json=proof)).json() == {"status": "scanned"}
@@ -214,7 +222,9 @@ async def test_pairing_to_scoped_ticket_and_revoke(client):
     assert not await pairing.desktop_session_active(h.uid, device, conv)
 
     result = (await h.post("poll", json=proof)).json()
-    assert set(result) == {"status", "agent_name", "conversation_id", "device_token", "expires_in"}
+    assert set(result) == {"status", "agent_name", "conversation_id", "device_token", "expires_in",
+                           "avatar_code", "is_admin"}
+    assert result["is_admin"] is False and result["avatar_code"] == "F06"
     assert result["status"] == "approved" and result["conversation_id"] == conv
     assert 0 < result["expires_in"] <= 86400
     token = result["device_token"]
@@ -241,6 +251,133 @@ async def test_pairing_to_scoped_ticket_and_revoke(client):
     assert await active(h) == {"active": False}
 
 
+def test_desktop_artwork_preserves_every_bundled_avatar_number():
+    assert len(set(pairing._AVATARS.values())) == 45
+    for key in avatar_keys_for_gender():
+        _, gender, number = key.split("-")
+        assert pairing._AVATARS[key] == gender[0].upper() + number
+
+
+async def test_windows_device_and_server_owned_appearance(client):
+    h = client
+    for invalid in ({"platform": "mobile"}, {"platform": "windows", "is_admin": True}, {"avatar_code": "F06"}):
+        assert (await h.post("start", json=invalid)).status_code == 422
+    scan, confirm, proof = await start(h, platform="windows")
+    # A stale mobile token must not upgrade a currently ordinary SQL account.
+    stale = bearer(create_jwt(h.uid, "admin"))
+    info = (await h.post("inspect", json=scan, headers=stale)).json()
+    assert info["device_name"] == "伴生桌面 · Windows"
+    assert (await h.post("approve", json=confirm, headers=stale)).status_code == 200
+    assert (await active(h))["device_name"] == info["device_name"]
+    # Refresh the character's look at exchange, using only the bound owner's agent.
+    h.sql.execute("UPDATE ai_agents SET avatar_key='companion-male-27' WHERE user_id=?", (h.uid,))
+    for forged in ({"is_admin": True}, {"avatar_code": "M01"}, {"platform": "mac"}):
+        assert (await h.post("poll", json={**proof, **forged})).status_code == 422
+    result = (await h.post("poll", json=proof)).json()
+    assert result["avatar_code"] == "M27" and result["is_admin"] is False
+    assert (await active(h))["device_name"] == info["device_name"]
+    assert (await h.post("ticket", headers=bearer(result["device_token"]))).status_code == 200
+
+
+@pytest.mark.parametrize("key", [None, "companion-male-14", "companion-female-21", "../F06", ""])
+async def test_unavailable_avatar_does_not_forge_a_character_or_break_grant(client, key):
+    h = client
+    h.sql.execute("UPDATE ai_agents SET avatar_key=? WHERE user_id=?", (key, h.uid))
+    proof = await approve(h)
+    result = (await h.post("poll", json=proof)).json()
+    assert result["avatar_code"] is None and result["is_admin"] is False
+    assert (await h.post("ticket", headers=bearer(result["device_token"]))).status_code == 200
+
+
+async def test_pre_upgrade_mac_pair_and_grant_keep_their_owner_and_can_be_revoked(client):
+    h = client
+    assert (await h.post("start")).status_code == 200
+    scan, confirm, proof = await start(h)
+    pair_key = pairing._pair(scan["session_id"])
+    slot_key = pairing._slot(h.uid)
+
+    async def as_legacy(key):
+        record = json.loads(await h.redis.get(key))
+        record.pop("platform")
+        assert "avatar_key" not in record.get("target", {})
+        await h.redis.set(key, json.dumps(record), keepttl=True)
+
+    await as_legacy(pair_key)
+    info = (await h.post("inspect", json=scan, headers=h.owner)).json()
+    assert info["device_name"] == "伴生桌面 · Mac"
+    assert (await h.post("approve", json=confirm, headers=h.owner)).status_code == 200
+    await as_legacy(slot_key)
+    result = (await h.post("poll", json=proof)).json()
+    assert result["avatar_code"] == "F06"
+    grant = await active(h)
+    assert grant["device_name"] == info["device_name"]
+    assert (await h.post("revoke", headers=h.owner, json={"device_id": grant["device_id"]})).status_code == 200
+
+
+async def test_role_change_after_approval_does_not_expose_owner_or_artwork(client):
+    proof = await approve(client)
+    client.sql.execute("UPDATE users SET role='admin' WHERE id=?", (client.uid,))
+    result = await client.post("poll", json=proof)
+    assert result.status_code == 410 and set(result.json()) == {"detail"}
+
+
+async def test_status_is_display_only_and_does_not_refresh_either_grant_key(client, monkeypatch):
+    h = client
+    for headers in ({}, h.owner, bearer("A" * 43)):
+        assert (await h.post("status", headers=headers, json={})).status_code == 401
+    token = await redeem(h)
+    grant = await active(h)
+    slot = pairing._slot(h.uid)
+    lookup = pairing._lookup(pairing._digest(token["Authorization"].split()[1]))
+    before = await h.redis.mget(slot, lookup)
+    # An accidental refresh to the normal 24-hour lifetime would be visible.
+    for key in [slot, lookup]:
+        await h.redis.pexpire(key, 30_000)
+    monkeypatch.setattr(ws_auth, "issue_ticket", AsyncMock())
+    expected = {"agent_name": "小伴", "conversation_id": "c" + h.uid, "avatar_code": "F06", "is_admin": False}
+    result = await h.post("status", headers=token, json={})
+    assert result.headers["Cache-Control"] == "no-store"
+    assert result.json() == expected
+    h.sql.execute("UPDATE ai_agents SET avatar_key='companion-male-25', nickname='新昵称' WHERE user_id=?", (h.uid,))
+    result = await h.post("status", headers=token, json={})
+    assert result.json() == {**expected, "avatar_code": "M25", "agent_name": "新昵称"}
+    ws_auth.issue_ticket.assert_not_awaited()
+    assert await h.redis.mget(slot, lookup) == before
+    for key in [slot, lookup]:
+        assert 0 < await h.redis.pttl(key) <= 30_000
+    await h.post("revoke", headers=h.owner, json={"device_id": grant["device_id"]})
+    assert (await h.post("status", headers=token, json={})).status_code == 401
+
+
+async def test_admin_downgrade_invalidates_status_even_while_in_pilot(client):
+    h = client
+    uid = "admin" + h.uid
+    await h.redis.set(pairing.PILOT_KEY, pairing._digest(uid), ex=60)
+    scan, confirmation, proof = await start(h, platform="windows")
+    await h.post("inspect", json=scan, headers=h.admin)
+    await h.post("approve", json=confirmation, headers=h.admin)
+    token = bearer((await h.post("poll", json=proof)).json()["device_token"])
+    h.sql.execute("UPDATE users SET role='user' WHERE id=?", (uid,))
+    response = await h.post("status", headers=token, json={})
+    assert response.status_code == 401 and set(response.json()) == {"detail"}
+
+
+async def test_revocation_while_status_is_loading_never_reports_a_stale_profile(client, monkeypatch):
+    h = client
+    token = await redeem(h)
+    device = (await active(h))["device_id"]
+    load = pairing._verified_appearance
+
+    async def revoke_during_lookup(uid, target):
+        result = await load(uid, target)
+        await pairing.Pairing(h.redis).revoke(uid, device)
+        return result
+
+    monkeypatch.setattr(pairing, "_verified_appearance", revoke_during_lookup)
+    result = await h.post("status", headers=token, json={})
+    assert result.status_code == 401 and set(result.json()) == {"detail"}
+
+
 async def test_scan_requires_phone_and_correct_code_no_secret_echo(client):
     h = client
     scan, confirm, proof = await start(h)
@@ -263,6 +400,15 @@ async def test_scan_requires_phone_and_correct_code_no_secret_echo(client):
     assert (await h.post("poll", json=proof)).json() == {"status": "denied"}
     assert (await h.post("cancel", json=proof)).status_code == 200
     assert (await h.post("poll", json=proof)).status_code == 410
+
+
+async def test_unauthorized_phone_role_cannot_inspect_or_confirm(client):
+    scan, confirm, proof = await start(client)
+    client.sql.execute("UPDATE users SET role='service' WHERE id=?", (client.uid,))
+    for action, body in [("inspect", scan), ("approve", confirm)]:
+        result = await client.post(action, json=body, headers=client.owner)
+        assert result.status_code == 403
+    assert (await client.post("poll", json=proof)).json() == {"status": "pending"}
 
 
 async def test_pending_revoke_cancel_prior_approval_and_expiry(client):
@@ -290,6 +436,7 @@ async def test_replacement_forces_old_device_out_and_logout_is_scoped(client):
     old_device = (await active(h))["device_id"]
     new = await redeem(h)
     assert (await h.post("ticket", headers=old)).status_code == 401
+    assert (await h.post("status", headers=old)).status_code == 401
     assert (await h.post("logout", headers=old)).status_code == 401
     assert (await h.post("revoke", headers=h.owner, json={"device_id": old_device})).status_code == 409
     assert (await h.post("ticket", headers=new)).status_code == 200
@@ -323,6 +470,7 @@ async def test_stale_roles_rebinding_deleted_or_archived_target(client, sql):
     h.sql.execute(sql)
     assert not await pairing.desktop_session_active(h.uid, grant["device_id"], "c"+h.uid, verify_owner=True)
     assert (await h.post("ticket", headers=token)).status_code == 401
+    assert (await h.post("status", headers=token)).status_code == 401
 
 
 async def test_cannot_switch_target_between_inspection_approval_and_poll(client):
