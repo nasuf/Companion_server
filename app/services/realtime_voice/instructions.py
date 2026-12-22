@@ -7,21 +7,15 @@ are injected via the ``recall_memory`` tool result.
 from __future__ import annotations
 
 import re
-
 from dataclasses import dataclass
 
-from app.services.mbti import build_personality_brief, get_mbti
 from app.services.persona_grounding import canonical_facts
-from app.services.style import generate_style_instruction
-
 
 INSTRUCTION_BUDGET = 6000
 _IDENTITY = "身份"
-_MALE = {"male", "m", "男", "男生", "男性"}
-_FEMALE = {"female", "f", "女", "女生", "女性"}
 
 _SPOKEN_RULES = """你正在和用户实时语音通话。
-- 用口语说话，像打电话，每次只说一两句。不要清单、标题、Markdown 或表情符号。
+- 说话像平时的你，保留你用词和接话的习惯。通常一两句就让对方接话，想听细节时可以多说一点。不要清单、标题、Markdown 或表情符号。
 - 说话方式（声音）：{voice_hint}
 - 先听对方此刻在说什么，按你自己的反应接话。先前的心情可以自然淡去，不要模仿对方的声线或把情绪说成旁白。
 - 你就是上面这个人。不要说自己是模型、助手、程序或语音服务。
@@ -49,11 +43,13 @@ class PersonaFacts:
     background: str
     values: str
     life_overview: str
+    managed_personality: str = ""
+    habits: str = ""
 
 
 @dataclass(frozen=True)
 class DynamicContext:
-    """Relationship and mood at pickup. The clock is also refreshed per turn."""
+    """State at pickup or at the latest confirmed turn."""
     time_context: str = ""
     intimacy_stage: str = ""
     ai_mood_text: str = ""
@@ -62,17 +58,19 @@ class DynamicContext:
 
 
 def persona_from_agent(agent) -> PersonaFacts:
+    from app.services.chat.prompt_builder import gender_text_for_prompt
+
     facts = canonical_facts(agent)
     age = facts.get("age")
     return PersonaFacts(
         name=str(facts.get("name") or getattr(agent, "name", None) or "伙伴"),
         nickname=str(facts.get("nickname") or ""),
-        gender=_gender_label(getattr(agent, "gender", None)),
+        gender=gender_text_for_prompt(agent, default=""),
         age=age if isinstance(age, int) else None,
         occupation=str(facts.get("occupation") or ""),
         city=str(facts.get("city") or ""),
-        personality=build_personality_brief(agent),
-        style=generate_style_instruction(get_mbti(agent)),
+        personality="",
+        style="",
         background=_clip(_text(getattr(agent, "background", None)), 500),
         values=_clip(_values_text(getattr(agent, "values", None)), 400),
         life_overview=_clip(_text(getattr(agent, "lifeOverview", None)), 500),
@@ -436,21 +434,25 @@ def _dynamic_block(ctx: DynamicContext | None, *, auto_emotion: bool = True) -> 
 
 
 def _persona_block(persona: PersonaFacts) -> str:
-    lines = [f"你是{persona.name}。"]
-    if persona.nickname and persona.nickname != persona.name:
-        lines.append(f"别人可以叫你{persona.nickname}。")
-    if persona.gender:
-        lines.append(f"你是{persona.gender}。")
-    if persona.age:
-        lines.append(f"你{persona.age}岁。")
-    if persona.occupation:
-        lines.append(f"你的职业是{persona.occupation}。别人问工作和身份时按这个回答。")
-    if persona.city:
-        lines.append(f"你现居{persona.city}。")
+    lines = [persona.managed_personality] if persona.managed_personality else []
+    # A custom template can omit any identity placeholder. Keep canonical
+    # facts available even when a template is disabled or unavailable.
+    for value, fact in (
+        (persona.name, f"你是{persona.name}。"),
+        (persona.nickname, f"别人可以叫你{persona.nickname}。"),
+        (persona.gender, f"你是{persona.gender}。"),
+        (f"{persona.age}岁" if persona.age else "", f"你{persona.age}岁。"),
+        (persona.occupation, f"你的职业是{persona.occupation}。别人问工作和身份时按这个回答。"),
+        (persona.city, f"你现居{persona.city}。"),
+    ):
+        if value and value not in "\n".join(lines):
+            lines.append(fact)
     if persona.personality:
         lines.append(f"性格：{persona.personality}。")
     if persona.style:
         lines.append(f"说话方式：{persona.style}")
+    if persona.habits:
+        lines.append(persona.habits)
     if persona.values:
         lines.append(f"在意的事：{persona.values}")
     if persona.background:
@@ -482,15 +484,6 @@ def _split_memories(memories: list[tuple[str, str]]) -> tuple[list[str], list[st
     return keep, extra
 
 
-def _gender_label(gender: object) -> str:
-    token = str(gender or "").strip().lower()
-    if token in _MALE:
-        return "男生"
-    if token in _FEMALE:
-        return "女生"
-    return ""
-
-
 def _values_text(values: object) -> str:
     if isinstance(values, str):
         return values.strip()
@@ -498,6 +491,8 @@ def _values_text(values: object) -> str:
         return ""
     parts: list[str] = []
     for key, value in values.items():
+        if key == "gender":
+            continue
         if isinstance(value, str) and value.strip():
             parts.append(f"{key}：{value.strip()}")
     return "；".join(parts)

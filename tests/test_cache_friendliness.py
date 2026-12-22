@@ -11,12 +11,12 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import nullcontext
 from datetime import date, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
-
 
 # ═══════════════════════════════════════════════════════════════════
 # P0: cached_input tokens 度量
@@ -236,8 +236,19 @@ class _FakeRedis:
     async def get(self, key):
         return self.store.get(key)
 
-    async def set(self, key, value, ex=None):
+    async def mget(self, *keys):
+        return [self.store.get(key) for key in keys]
+
+    async def set(self, key, value, ex=None, nx=False, xx=False):
+        if (nx and key in self.store) or (xx and key not in self.store):
+            return False
         self.store[key] = value
+        return True
+
+    async def eval(self, script, num_keys, key, sample_key, raw, payload, ttl):
+        if self.store.get(key) != raw:
+            return 0
+        return await self.set(sample_key, payload, ex=ttl)
 
     async def delete(self, key):
         self.store.pop(key, None)
@@ -255,7 +266,11 @@ async def test_expression_sample_cached_across_turns():
     redis.store[mod._EXPR_KEY.format(agent_id="a1", user_id="u1")] = json.dumps(
         expressions, ensure_ascii=False,
     )
-    with patch.object(mod, "get_redis", AsyncMock(return_value=redis)):
+    with (
+        patch.object(mod, "is_prompt_enabled", AsyncMock(return_value=True)),
+        patch.object(mod, "_read_scope", AsyncMock(return_value=mod._SourceScope("w", 0, {}))),
+        patch.object(mod, "get_redis", AsyncMock(return_value=redis)),
+    ):
         first = await mod.sample_expression_habits("a1", "u1")
         second = await mod.sample_expression_habits("a1", "u1")
         third = await mod.sample_expression_habits("a1", "u1")
@@ -273,12 +288,17 @@ async def test_expression_learn_invalidates_sample_cache():
     sample_key = mod._SAMPLE_KEY.format(agent_id="a1", user_id="u1")
     redis.store[sample_key] = json.dumps(["旧抽样"], ensure_ascii=False)
     messages = [
-        {"role": "user", "content": f"消息{i}"} for i in range(5)
+        {"id": f"m{i}", "role": "user", "content": f"消息{i}"} for i in range(5)
     ]
     with (
         patch.object(mod, "get_redis", AsyncMock(return_value=redis)),
         patch.object(mod, "get_prompt_text", AsyncMock(return_value="{conversation}")),
         patch.object(mod, "get_utility_model"),
+        patch.object(mod, "owner_write_scope", return_value=nullcontext(AsyncMock())),
+        patch.object(mod, "is_prompt_enabled", AsyncMock(return_value=True)),
+        patch.object(mod, "_read_scope", AsyncMock(return_value=mod._SourceScope(
+            "w", 0, {m["id"]: m["content"] for m in messages},
+        ))),
         patch.object(mod, "invoke_json", AsyncMock(return_value=[
             {"situation": "表示赞同", "style": "用 对对对"},
         ])),

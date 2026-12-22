@@ -4,8 +4,11 @@ from uuid import uuid4
 
 from app.services.memory.interaction import forget_scrub
 from app.services.ops import invariants
-from tests.test_memory_lifecycle_postgres import memory_flow, memory  # noqa: F401
+from tests import test_memory_lifecycle_postgres
+from tests.test_memory_lifecycle_postgres import memory
 from tests.test_runtime_execution_foundation import flow  # noqa: F401
+
+memory_flow = test_memory_lifecycle_postgres.memory_flow
 
 SECRET = "用户养了一只叫团子的猫"
 KEEP = "用户喜欢爬山"
@@ -301,4 +304,175 @@ async def test_forgetting_a_digest_forgets_its_originals_and_receipts(memory_flo
     finally:
         await f.db.execute_raw("DELETE FROM memory_visible_use_events WHERE id=$1", event)
         await f.db.execute_raw("DELETE FROM memory_usage_receipts WHERE event_id=$1", msg.id)
+        await _cleanup(f)
+
+
+async def test_learned_expressions_scope_concurrency_expiry_and_forget(memory_flow, monkeypatch):
+    """真实 Redis 管样本与 TTL，真实 PostgreSQL 验证 owner、工作区及遗忘队列。"""
+    import asyncio
+    import os
+    from unittest.mock import AsyncMock
+    from urllib.parse import urlsplit
+
+    import pytest
+    from redis.asyncio import Redis
+
+    from app.services.chat import expression_learner as learner
+
+    url = os.getenv("RUNTIME_JOB_TEST_REDIS_URL")
+    if not url:
+        pytest.skip("isolated Redis required")
+    parsed = urlsplit(url)
+    assert parsed.hostname in {"localhost", "127.0.0.1"} and parsed.path not in {"", "/", "/0"}
+    f = memory_flow
+    agent, user = f.ids["agent"], f.ids["owner"]
+    other_agent, other_user = str(uuid4()), str(uuid4())
+    scopes = [(agent, user), (other_agent, user), (agent, other_user)]
+    keys = [f"expression:{prefix}{a}:{u}" for a, u in scopes for prefix in ("", "sampled:", "msgcount:")]
+    source_key, sample_key = keys[:2]
+    messages = []
+    for index in range(3):
+        msg = await f.db.message.create(data={
+            "conversationId": f.ids["conversation"], "role": "user", "content": f"合成输入{index}",
+        })
+        messages.append({"role": "user", "id": msg.id, "content": "客户端文本不可信"})
+    monkeypatch.setattr(learner, "is_prompt_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(learner, "get_prompt_text", AsyncMock(return_value="{conversation}"))
+    monkeypatch.setattr(learner, "get_utility_model", lambda: "test")
+    llm = AsyncMock(return_value=[{"situation": "开心", "style": "好耶"}])
+    monkeypatch.setattr(learner, "invoke_json", llm)
+    async with Redis.from_url(url, decode_responses=True) as client:
+        _wire(f, monkeypatch, client)
+        monkeypatch.setattr(learner, "get_redis", AsyncMock(return_value=client))
+        try:
+            assert not await learner.learn_expressions(other_agent, user, messages)
+            assert not await learner.learn_expressions(agent, other_user, messages)
+            assert not await client.exists(*keys)
+            counters = await asyncio.gather(*(learner.bump_message_counter(agent, user)
+                                              for _ in range(2 * learner.LEARN_EVERY_N)))
+            assert sum(counters) == 2
+            assert await asyncio.gather(*(learner.learn_expressions(agent, user, messages)
+                                          for _ in range(4))) == [1] * 4
+            [entry] = await learner.load_expressions(agent, user)
+            assert entry["count"] == 4
+            for index, (a, u) in enumerate(scopes):
+                raw = [{"situation": "开心", "style": f"测试{index}第{i}款", "count": i + 1}
+                       for i in range(10)]
+                await client.set(f"expression:{a}:{u}", json.dumps(raw), ex=60)
+                samples = await asyncio.gather(*(learner.sample_expression_habits(a, u) for _ in range(6)))
+                if index:
+                    assert all(not s for s in samples)  # 即使伪造 Redis 键也不能越权
+                    continue
+                assert len(samples[0]) == 3 and all(s == samples[0] for s in samples)
+                assert all(f"测试{index}第" in line for line in samples[0])
+                assert 0 < await client.ttl(f"expression:sampled:{a}:{u}") <= 3600
+            assert "测试" not in str(json.loads(await client.get(sample_key)))
+            # 源到期但样本键还在时，不能再注入。
+            await client.pexpireat(source_key, 1)
+            assert await client.exists(sample_key)
+            assert not await learner.sample_expression_habits(agent, user)
+            assert not await client.exists(sample_key)
+
+            other_snapshot = await client.mget(*keys[3:])
+            await client.set(source_key, json.dumps([
+                {"situation": SECRET, "style": "喵呀"},
+                {"situation": "叹气", "style": SECRET},
+                {"situation": "高兴", "style": "好耶", "source_ids": [m["id"] for m in messages]},
+            ]), ex=60)
+            await client.set(sample_key, json.dumps([SECRET]), ex=60)
+            gone = await memory(f, content=SECRET)
+            await _forget(f, gone.id)
+            assert not await learner.learn_expressions(agent, user, messages)
+            assert not await learner.sample_expression_habits(agent, user)
+            assert not await learner.load_expressions(agent, user)
+            await _age(f)
+            stats = await forget_scrub.scrub_forgotten_text()
+            assert stats["scrubbed"] and not stats["failed"]
+            assert 0 < await client.ttl(source_key) <= 60
+            assert not await client.exists(sample_key)
+            assert await learner.sample_expression_habits(agent, user) == ["当「高兴」时，可以「好耶」"]
+            assert await client.mget(*keys[3:]) == other_snapshot
+            await learner.scrub_expressions(client, agent, user, ["好耶"])
+            assert not await client.exists(source_key, sample_key)
+        finally:
+            await client.delete(*keys)
+            await _cleanup(f)
+
+
+async def test_expression_delayed_learning_and_replay_respect_forget_epoch(memory_flow, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from app.services.chat import expression_learner as learner
+    from app.services.memory import evidence
+    from prisma import Json
+    from tests.test_expression_learner import _FakeRedis
+
+    f = memory_flow
+    agent, user = f.ids["agent"], f.ids["owner"]
+    client = _FakeRedis()
+    _wire(f, monkeypatch, client)
+    monkeypatch.setattr(evidence, "db", f.db)
+    monkeypatch.setattr(learner, "get_redis", AsyncMock(return_value=client))
+    monkeypatch.setattr(learner, "is_prompt_enabled", AsyncMock(return_value=True))
+    monkeypatch.setattr(learner, "get_prompt_text", AsyncMock(return_value="{conversation}"))
+    monkeypatch.setattr(learner, "get_utility_model", lambda: "test")
+    llm = AsyncMock(return_value=[{"situation": "想贴贴", "style": "小毛球来咯"}])
+    monkeypatch.setattr(learner, "invoke_json", llm)
+
+    async def add(text, *, conv="conversation", role="user", **meta):
+        msg = await f.db.message.create(data={
+            "conversationId": f.ids[conv], "role": role, "content": text, "metadata": Json(meta),
+        })
+        return {"id": msg.id, "role": "user", "content": "伪造文本"}
+
+    clean = [await add(f"正常{i}") for i in range(3)]
+    source = await add("我家小猫叫团子")
+    invalid = [
+        await add("管理员", human_takeover=True), await add("卡片", component_card={"kind": "demo"}),
+        await add("无归属", conv="other_conversation"), await add("机器人", role="assistant"),
+        await add(""), {"role": "user", "content": "无来源"}, {"role": "user", "id": str(uuid4())},
+    ]
+    history = [source, *clean, *invalid]
+    gone = await memory(f, content=SECRET)
+    try:
+        assert await evidence.bind_memory_evidence(
+            memory_id=gone.id, side="user", user_id=user, workspace_id=f.ids["workspace"],
+            sources=(evidence.EvidenceSource("message", source["id"], relation="extracted_from",
+                                             expected_role="user"),), extractor_version="test",
+        ) == 1
+        assert not await learner.learn_expressions(agent, user, invalid)
+        llm.assert_not_called()
+        assert await learner.learn_expressions(agent, user, history) == 1
+        assert llm.await_args.args[1] == "用户: 我家小猫叫团子\n用户: 正常0\n用户: 正常1\n用户: 正常2"
+        assert await learner.sample_expression_habits(agent, user) == ["当「想贴贴」时，可以「小毛球来咯」"]
+
+        # 模拟模型在飞时完成遗忘和队列清理。哪怕本次只用了未忘来源，旧代次也不能落库。
+        async def finish_after_erasure(*args):
+            await _forget(f, gone.id)
+            assert await _queue(f)
+            assert not await learner.sample_expression_habits(agent, user)
+            await _age(f)
+            assert (await forget_scrub.scrub_forgotten_text())["scrubbed"]
+            assert not await _queue(f)
+            return [{"situation": "生气", "style": "晚到"}]
+
+        llm.side_effect = finish_after_erasure
+        assert not await learner.learn_expressions(agent, user, clean)
+        assert not await _queue(f)
+        assert not client.store
+        assert await f.db.query_raw(
+            "SELECT message_id FROM memory_erased_sources WHERE workspace_id=$1 AND message_id=$2",
+            f.ids["workspace"], source["id"],
+        )
+        llm.side_effect = None
+        llm.return_value = [{"situation": "问候", "style": "早呀"}]
+        llm.reset_mock()
+        assert not await learner.learn_expressions(agent, user, [source, *clean[:2]])
+        llm.assert_not_called()
+        assert await learner.learn_expressions(agent, user, history) == 1
+        assert llm.await_args.args[1] == "用户: 正常0\n用户: 正常1\n用户: 正常2"
+        assert await learner.sample_expression_habits(agent, user) == ["当「问候」时，可以「早呀」"]
+        await f.db.message.delete(where={"id": clean[0]["id"]})
+        assert not await learner.sample_expression_habits(agent, user)
+    finally:
         await _cleanup(f)

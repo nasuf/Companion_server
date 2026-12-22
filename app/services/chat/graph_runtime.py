@@ -51,6 +51,7 @@ class ChatFrame:
     completion_reason: str | None = None
     completion_reason_set: bool = False
     _build_main_chat_messages: Any = None
+    _build_tier_expression: Any = None
     _cancel_fetch_task: asyncio.Task | None = None
     _cancel_l3_task: asyncio.Task | None = None
     aggregated_turn_text: str = None

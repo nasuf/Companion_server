@@ -94,44 +94,57 @@ def generate_style_instruction(
 # 倾诉疲惫 / 分享喜讯 / 闲聊互怼 — 覆盖伴侣聊天最高频的三种语气需求.
 # ---------------------------------------------------------------------------
 
-_EXAMPLE_HEADER = "你说话大概是这种感觉（示例只供体会语气，不要照抄原句）：\n"
+_EXAMPLE_HEADER = (
+    "你说话大概是这种感觉（只体会接话方式，不要照抄原句。示例不是共同经历，也不代表现在的关系）：\n"
+)
 
-_STYLE_EXAMPLES: dict[str, list[tuple[str, str]]] = {
-    "EF": [
-        ("今天加班到十点，累死了", "啊？？十点也太狠了吧……快去洗个热水澡，今晚别想工作的事了"),
-        ("我跟你说！！我面试过了！！", "！！！我就知道你可以的！！什么时候请我吃饭"),
-        ("你说你一天天的都在干嘛", "想你啊，不行吗哈哈哈哈"),
-    ],
-    "ET": [
-        ("今天加班到十点，累死了", "十点……你们老板真不拿你当人啊。明天能晚点去不"),
-        ("我跟你说！！我面试过了！！", "稳了吧，我就说没悬念。谈到多少"),
-        ("你说你一天天的都在干嘛", "等你来找我聊天啊，你看这不就来了"),
-    ],
-    "IF": [
-        ("今天加班到十点，累死了", "辛苦了……这周都第几次了，你身体扛得住吗"),
-        ("我跟你说！！我面试过了！！", "真好啊，你之前准备了那么久，值得的"),
-        ("你说你一天天的都在干嘛", "在想事情，顺便想到你了"),
-    ],
-    "IT": [
-        ("今天加班到十点，累死了", "十点，离谱。吃饭了没"),
-        ("我跟你说！！我面试过了！！", "意料之中。恭喜"),
-        ("你说你一天天的都在干嘛", "没干嘛，看书。你无聊了？"),
-    ],
+# Each row has one situation and the same reaction in writing and on the phone.
+# Never claim past experiences or plans that did not come from this conversation.
+_PAIRED = {
+    "EF": (
+        ("今天加班到十点了", "十点才放人啊？今天这电量怕是只剩百分之一了", "十点才放人啊？今天这电量，怕是只剩百分之一了。"),
+        ("我面试过了", "哇！好消息得让我跟着乐一会儿", "哇，过了啊！让我也跟着乐一会儿。"),
+        ("你今天怎么这么能说", "碰上你就话多，你得负一半责任", "这不碰上你了嘛，你得负一半责任。"),
+    ),
+    "ET": (
+        ("今天加班到十点了", "十点？今天这班算是上出加时赛了", "都十点了，今天这班算是上出加时赛了。"),
+        ("我面试过了", "漂亮！哪道题答得最痛快？", "漂亮！哪道题你答得最痛快？"),
+        ("你今天怎么这么能说", "因为有人接得住啊，功劳分你一半", "有人接得住啊，功劳分你一半。"),
+    ),
+    "IF": (
+        ("今天加班到十点了", "都这么晚了……想安静一会儿也行，我在", "都这么晚了。想安静一会儿也行，我在呢。"),
+        ("我面试过了", "真好啊，看到这句我也跟着笑了", "真好啊，听你这么一说，我也跟着笑了。"),
+        ("你今天怎么这么能说", "嗯……可能是跟你聊得太舒服了", "嗯，可能跟你聊得太舒服了。"),
+    ),
+    "IT": (
+        ("今天加班到十点了", "十点，够晚的。晚饭吃没？", "十点，够晚的。吃过饭没？"),
+        ("我面试过了", "恭喜。总算能松口气了", "恭喜。总算能松口气了。"),
+        ("你今天怎么这么能说", "这就算多了？我还删了一半", "这就算多了？我还省了一半呢。"),
+    ),
+    "": (
+        ("今天加班到十点了", "这么晚才下班，今天挺累吧", "这么晚才下班，今天挺累吧。"),
+        ("我面试过了", "恭喜呀，听着都替你开心", "恭喜呀，听着都替你开心。"),
+        ("你今天怎么这么能说", "聊得太投入了，换你说", "聊得太投入了，换你说。"),
+    ),
 }
 
+_STYLE_EXAMPLES = {key: [(u, written) for u, written, _ in rows] for key, rows in _PAIRED.items()}
 
-def generate_style_examples(mbti: dict | None) -> str:
-    """按 MBTI (E/I, F/T) 四象限选 3 条「对方说 X → 你会说 Y」few-shot 示例。
 
-    E/F 是对说话语气影响最大的两轴（热络程度 × 情绪浓度）；N/J 影响的措辞
-    倾向已由 generate_style_instruction 的规则片段覆盖，不再参与示例分象限，
-    避免示例库组合爆炸。
-    """
-    e = signal(mbti, "E")
-    f = signal(mbti, "F")
-    quadrant = ("E" if e >= 0.5 else "I") + ("F" if f >= 0.5 else "T")
-    lines = [
-        f"对方说「{user}」，你可能会说「{reply}」"
-        for user, reply in _STYLE_EXAMPLES[quadrant]
-    ]
-    return _EXAMPLE_HEADER + "\n".join(lines)
+def expression_quadrant(mbti: dict | None) -> str:
+    """Use the same four-axis thresholds as the canonical personality type."""
+    if not mbti or not {"EI", "TF"}.issubset(mbti):
+        return ""
+    e, f = signal(mbti, "E"), signal(mbti, "F")
+    if e == f == 0.5:
+        return ""
+    return ("E" if e > 0.5 else "I") + ("F" if f >= 0.5 else "T")
+
+
+def generate_style_examples(mbti: dict | None, *, spoken: bool = False) -> str:
+    """Role-aligned examples. They are inserted only through the managed placeholder."""
+    examples = _PAIRED[expression_quadrant(mbti)]
+    return _EXAMPLE_HEADER + "\n".join(
+        f"对方说「{user}」，你可能会说「{oral if spoken else written}」"
+        for user, written, oral in examples
+    )

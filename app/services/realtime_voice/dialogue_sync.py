@@ -96,6 +96,8 @@ class DialogueSync:
         self.seen: deque[str] = deque(maxlen=256)
         self.channels: list[str] = []
         self.focus = LiveDialogue()
+        self.style_status = ""
+        self.habit_count = 0
         self.guard = asyncio.Lock()
 
         self.sequence = 0

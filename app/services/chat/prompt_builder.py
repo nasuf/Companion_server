@@ -226,8 +226,8 @@ def _render_section(template: str, params: dict[str, Any]) -> str:
     return render_template(template, params)
 
 
-_MALE_GENDER_TOKENS = frozenset({"male", "男", "男生"})
-_FEMALE_GENDER_TOKENS = frozenset({"female", "女", "女生"})
+_MALE_GENDER_TOKENS = frozenset({"male", "m", "男", "男生", "男性"})
+_FEMALE_GENDER_TOKENS = frozenset({"female", "f", "女", "女生", "女性"})
 
 
 def _gender_token(value: Any) -> str | None:
@@ -239,7 +239,7 @@ def _gender_token(value: Any) -> str | None:
     return None
 
 
-def _gender_text_for_prompt(agent: Any) -> str:
+def gender_text_for_prompt(agent: Any, *, default: str = "女生") -> str:
     """女生/男生 for the identity section.
 
     The canonical field is ``ai_agents.gender``. ``values.gender`` is only a
@@ -257,10 +257,10 @@ def _gender_text_for_prompt(agent: Any) -> str:
             return "男生"
         if token in _FEMALE_GENDER_TOKENS:
             return "女生"
-    return "女生"
+    return default
 
 
-async def _build_personality_section(agent: Any) -> _PromptBody | None:
+async def _build_personality_section(agent: Any, *, spoken: bool = False) -> _PromptBody | None:
     """Build the personality section using MBTI (spec §1.2).
 
     段模板 chat.personality_section 由 registry 管理; MBTI 详情与风格片段为
@@ -278,7 +278,7 @@ async def _build_personality_section(agent: Any) -> _PromptBody | None:
 
     name = getattr(agent, "name", None) or "伙伴"
     age = getattr(agent, "age", None)
-    gender_text = _gender_text_for_prompt(agent)
+    gender_text = gender_text_for_prompt(agent)
 
     mbti = get_mbti(agent)
     mbti_line = format_mbti_for_prompt(mbti)
@@ -317,7 +317,7 @@ async def _build_personality_section(agent: Any) -> _PromptBody | None:
         "mbti_detail": detail,
         "style_rules": style,
         # C2: MBTI 四象限说话示例 (few-shot). per-agent 稳定 — 不破坏 cache 前缀.
-        "style_examples": generate_style_examples(mbti),
+        "style_examples": generate_style_examples(mbti, spoken=spoken),
     })
     if not _has_prompt_body(body):
         return None
@@ -630,6 +630,10 @@ async def _build_expression_habits_section(
     """
     if not expression_habits:
         return None
+    from app.services.chat.expression_learner import sanitize_habits
+    expression_habits = sanitize_habits(expression_habits)
+    if not expression_habits:
+        return None
     tpl = await _get_optional_prompt("chat.expression_habits_section")
     if tpl is None:
         return None
@@ -639,6 +643,21 @@ async def _build_expression_habits_section(
         ),
         "chat.expression_habits_section",
     )
+
+
+async def tier_expression(
+    *, habits: list[str], stage: str | None, relation: str, mood: str, patience: str | None,
+) -> str:
+    """Use the main reply's managed sections even on the short everyday path."""
+    relationship, references, feeling = await asyncio.gather(
+        _build_emotion_section(intimacy_stage=stage, relation_meta_line=relation),
+        _build_expression_habits_section(habits),
+        _build_ai_mood_section(mood),
+    )
+    return "\n".join(str(part) for part in (
+        relationship and relationship.body, patience, references and references.body,
+        feeling and feeling.body,
+    ) if part)
 
 
 async def _build_time_context_section(time_context: str | None) -> _PromptBody | None:

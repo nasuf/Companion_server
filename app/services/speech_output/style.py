@@ -60,12 +60,12 @@ def rate_instruction(rate: float) -> str:
 
 
 def build_call_delivery_hint(
-    *, instruction: str | None, rate: float, enabled: bool, scale: float,
+    *, instruction: str | None, rate: float, enabled: bool, scale: float, compact: bool = False,
 ) -> str:
-    """Pin the speaking style for one call, leaving the actual words to Omni."""
+    """Pin delivery at pickup. Subsequent notes only reinforce explicit settings."""
     custom = (instruction or "").strip()
     if not custom or custom in (DEFAULT_STYLE_INSTRUCTION, DEFAULT_STYLE_INSTRUCTION.replace("。保持原文", "，保持原文")):
-        delivery = _CASUAL_DELIVERY
+        delivery = "" if compact else _CASUAL_DELIVERY
     else:
         delivery = resolve_style_instruction(custom)
     if not enabled or not emotion_score(50, scale):
@@ -73,9 +73,13 @@ def build_call_delivery_hint(
     elif scale < 0.75:
         mood = "情绪只流露一点。"
     elif scale <= 1.25:
-        mood = "随话意轻微起伏，开心带点笑意，安慰时放柔。"
+        mood = "" if compact else "情绪随话意自然变化。"
     else:
         mood = "情绪可以鲜明些，仍像日常说话。"
+    if compact:
+        # The turn-specific colour follows this reminder. Never truncate a
+        # custom instruction or repeat the general emotional examples.
+        return "".join(("保持原声线和口音。", delivery, rate_instruction(rate), mood))
     return "".join((VOICE_ANCHOR, delivery, rate_instruction(rate), mood, "别越说越快，别喊，别带哭腔。"))
 
 

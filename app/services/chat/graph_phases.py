@@ -7,8 +7,12 @@ It deliberately has no checkpoint or replay implementation.
 
 from __future__ import annotations
 
+import asyncio
+
 from app.services.chat.memory_usage import submit_memory_usage
-from app.services.chat.live_dialogue import author_words, current_evidence, current_memories, voice_row
+from app.services.chat.live_dialogue import (
+    author_words, cancellation_for_chat, current_evidence, current_memories, voice_row,
+)
 from app.services.memory.retrieval.live_check import keep_live_memories
 from app.services.chat import reply_repetition, token_budget
 from app.services.chat.reply_repetition import review as repetition_review
@@ -1038,6 +1042,47 @@ async def prepare_reply(ctx):
         }
     )
 
+    # Read once after deliberate pacing. Tier, fallback and rewrites all
+    # see the same expression inputs. A failed optional read loses only that
+    # section; cancellation of the parent turn still propagates.
+    inputs = None
+
+    async def expression_inputs():
+        nonlocal inputs
+        if inputs is None:
+            async def optional(read, default):
+                try:
+                    async with asyncio.timeout(0.18):
+                        return await read()
+                except Exception as exc:  # noqa: BLE001 - isolate optional sources
+                    services.logger.debug("[expression] unavailable (%s)", type(exc).__name__)
+                    return default
+
+            async def meta():
+                return services.format_relation_meta_line(
+                    await services.get_relation_meta(ctx.conversation_id)
+                )
+
+            async def mood():
+                return services.format_ai_mood_text(await services.load_ai_mood(ctx.conversation_id))
+
+            inputs = await asyncio.gather(
+                optional(lambda: services.sample_expression_habits(ctx.agent_id, ctx.user_id), []),
+                optional(meta, ""), optional(mood, ""),
+            )
+        return inputs
+
+    async def _build_tier_expression() -> str:
+        from app.services.chat.prompt_builder import tier_expression
+
+        habits, relation, mood = await expression_inputs()
+        return await tier_expression(
+            habits=habits, stage=ctx.intimacy_stage, relation=relation,
+            mood=mood, patience=patience_instruction,
+        )
+
+    ctx._build_tier_expression = _build_tier_expression
+
     async def _build_main_chat_messages() -> list[dict]:
         started = services.perf_counter()
         prompt_diagnostics: dict[str, services.Any] = {}
@@ -1061,29 +1106,13 @@ async def prepare_reply(ctx):
             services.logger.debug(
                 f"[MUSIC] co-listening context skipped: {music_context_err}"
             )
-        try:
-            expression_habits = await services.sample_expression_habits(
-                ctx.agent_id, ctx.user_id
-            )
-        except Exception as expr_err:
-            services.logger.debug(f"[EXPR] habits sample skipped: {expr_err}")
-            expression_habits = []
+        expression_habits, relation_meta_line, ai_mood_text = await expression_inputs()
         session_recap = None
         if ctx.session_recap_task is not None:
             try:
                 session_recap = await ctx.session_recap_task
             except Exception as recap_err:
                 services.logger.debug(f"[RECAP] session recap skipped: {recap_err}")
-        try:
-            relation_meta_line = services.format_relation_meta_line(
-                await services.get_relation_meta(ctx.conversation_id)
-            )
-        except Exception as meta_err:
-            services.logger.debug(f"[RELMETA] skipped: {meta_err}")
-            relation_meta_line = ""
-        ai_mood_text = services.format_ai_mood_text(
-            await services.load_ai_mood(ctx.conversation_id)
-        )
         offline_activity = None
         try:
             from app.services.offline.module_settings import is_activity_enabled
@@ -1115,7 +1144,9 @@ async def prepare_reply(ctx):
             reply_total=ctx.max_total,
             intimacy_stage=ctx.intimacy_stage,
             time_context=ctx.time_context,
-            temporal_instructions=ctx.temporal_instructions,
+            temporal_instructions="\n".join(filter(None, (
+                ctx.temporal_instructions, cancellation_for_chat(ctx.user_message, ctx.messages_dicts),
+            ))),
             temporal_evidence=ctx.temporal_evidence,
             time_memories=ctx.time_memories or None,
             timeline=getattr(ctx.fetched, "timeline", None),
@@ -1369,6 +1400,7 @@ async def generate_reply(ctx):
         user_message=ctx.user_message,
         agent=ctx.agent,
         chat_messages_factory=ctx._build_main_chat_messages,
+        tier_expression_factory=getattr(ctx, "_build_tier_expression", None),
         needs_web_search=ctx.needs_web_search,
         web_search_location=ctx.location_context.web_search_location(),
         reply_count=ctx.reply_count,

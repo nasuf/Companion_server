@@ -8,7 +8,7 @@ workspace and replaces it with a placeholder:
   any other string holding the text is replaced;
 - `trace_runs` inputs/outputs/extra/events and the `message_traces` mirror;
 - `memory_visible_use_events.payload` (per-turn visible-use feedback);
-- Redis pending deletion / contradiction tickets that mention the memory.
+- Redis pending tickets and learned expressions that mention the memory.
 
 Rows wait `SCRUB_DELAY_MINUTES` first, so a turn that was mid-flight when the user
 forgot finishes writing its trace before the scrub runs. Rows of one workspace are
@@ -194,11 +194,14 @@ async def _live_texts(workspace_id: str, texts: list[str]) -> set[str]:
 
 async def _scrub_workspace(workspace_id: str, rows: list[dict]) -> dict[str, int]:
     """One pass over a workspace for every forgotten memory queued in it."""
+    from app.services.chat.expression_learner import scrub_expressions
+
     conversations = await db.query_raw(
-        "SELECT id FROM conversations WHERE workspace_id=$1", workspace_id,
+        """SELECT c.id, w.agent_id, w.user_id FROM chat_workspaces w
+           LEFT JOIN conversations c ON c.workspace_id=w.id WHERE w.id=$1""", workspace_id,
     )
-    conversation_ids = [c["id"] for c in conversations]
-    if not conversation_ids:
+    conversation_ids = [c["id"] for c in conversations if c["id"]]
+    if not conversations:
         return {"messages": 0, "trace_runs": 0, "mirrors": 0, "feedback": 0, "pending": 0}
     memory_ids = {r["memory_id"] for r in rows}
     messages, texts = await _scrub_messages(workspace_id, conversation_ids, memory_ids,
@@ -223,6 +226,8 @@ async def _scrub_workspace(workspace_id: str, rows: list[dict]) -> dict[str, int
         "conversation_id=ANY($1::text[])", conversation_ids, memory_ids, texts,
     )
     pending = await _scrub_pending(conversation_ids, memory_ids, texts)
+    owner = conversations[0]
+    await scrub_expressions(await get_redis(), owner["agent_id"], owner["user_id"], texts)
     return {"messages": messages, "trace_runs": runs, "mirrors": mirrors,
             "feedback": feedback, "pending": pending}
 

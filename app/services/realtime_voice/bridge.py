@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from difflib import SequenceMatcher
 
-from app.services.chat.live_dialogue import LiveDialogue, clip_dialogue
+from app.services.chat.live_dialogue import LiveDialogue, cancellation_cue, clip_dialogue
 from app.services.realtime_voice.billing import split_usage
 from app.services.realtime_voice.call_stats import CallStats
 from app.services.realtime_voice.dialogue_sync import DialogueSync, spoken_row
@@ -52,6 +52,7 @@ from app.services.realtime_voice.protocol import (
     response_create_event,
     system_note_event,
 )
+from app.services.realtime_voice.turn_state import TurnState
 from app.services.speech_output.client import apply_volume
 from app.services.time_domain.timestamps import parse_time
 
@@ -228,9 +229,12 @@ class VoiceBridge:
         earlier_replies: list[str] | None = None,
         stats: CallStats | None = None,
         sync: DialogueSync | None = None,
+        turn_state: TurnState | None = None,
     ) -> None:
         self._sync = sync
+        self._turn_state = turn_state
         self._focus = sync.focus if sync else LiveDialogue()
+        self._cancellation_cue = ""
         self._send_provider = send_provider
         self._send_client = send_client
         self._retrieve_memories = retrieve_memories
@@ -257,6 +261,10 @@ class VoiceBridge:
         self._quiet_turn = False
         self._local_turn = False
         self._last_assistant_text = initial_topic
+        # Unlike the retrieval topic (which can contain both roles), only an
+        # assistant reply can have offered to wait for an update.
+        prior = earlier_replies[-1] if earlier_replies else ""
+        self._prior_reply = prior[-160:] if prior and initial_topic.endswith(prior[-30:]) else ""
         self._recent_replies: deque[str] = deque(maxlen=_REPEAT_WINDOW)
         # The agent's lines from the seeded history count as said for the
         # repeat check only (echo checks use _recent_replies): on 2026-11-09
@@ -390,7 +398,7 @@ class VoiceBridge:
             if row["id"] not in sync.seen:
                 await self._send_chat_row(sync, row)
             sync.accepted(row)
-        if page and len(page) < 24:
+        if page and len(page) < 24 and sync.cursor[0] is not None:
             stamp = max(sync.since, sync.cursor[0] - timedelta(seconds=2))
             sync.cursor = (stamp, "")
 
@@ -400,7 +408,7 @@ class VoiceBridge:
             self.stats.continuity("sync_skipped")
             return
         stamp = parse_time(row["createdAt"])
-        earlier = self._focus.latest_at and stamp < self._focus.latest_at
+        earlier = self._focus.latest_at and (stamp is None or stamp < self._focus.latest_at)
         label = "【先前聊天消息，早于当前发言】" if earlier else "【聊天消息】"
         text = clip_dialogue(row["content"], 640)
         sync.sequence += 1
@@ -413,9 +421,15 @@ class VoiceBridge:
         meta = source["metadata"]
         media = isinstance(meta,dict) and (meta.get("attachments") or meta.get("link_card"))
         self.stats.continuity("sync_media" if media else "sync_text")
-        self._observe(row["role"], row.get("evidence_text", text), channel="text", at=stamp)
+        authored = row.get("evidence_text", text)
+        self._observe(row["role"], authored, channel="text", at=stamp)
+        if row["role"] == "user" and stamp is not None and not earlier:
+            self._cancellation_cue = cancellation_cue(authored, self._prior_reply)
+            if self._turn_state:
+                self._turn_state.newer_text(authored)
         if not earlier:
             self._last_assistant_text = text[-180:]
+            self._prior_reply = text[-160:] if row["role"] == "assistant" else ""
 
     def _observe(self, role: str, text: str, *, channel: str, at=None) -> None:
         if self._focus.observe(role, text, channel=channel, at=at):
@@ -462,6 +476,8 @@ class VoiceBridge:
             return
         self._closed = True
         self._ended_at = time.monotonic()
+        if self._turn_state:
+            self._turn_state.cancel()
         for task in (self._reply_task, self._tool_task, self._tool_search, self._prefetch_task,
                      *(segment.prefetch for segment in self._segments.values()), *self._watchdogs):
             if task is not None and not task.done():
@@ -965,7 +981,9 @@ class VoiceBridge:
 
         logger.info("[realtime-voice] user transcript len=%d", len(text))
         self._user_message_id = None
+        self._cancellation_cue = cancellation_cue(text, self._prior_reply) if confirmed else ""
         if confirmed:
+            self._prior_reply = ""
             self._observe(
                 "user", text, channel="realtime_voice",
                 at=datetime.now(UTC) - timedelta(seconds=max(0, time.monotonic() - (segment.stopped_at or segment.arrived))),
@@ -980,6 +998,8 @@ class VoiceBridge:
             self._prefetch_message_id = None
             if confirmed and not quiet and not self._local_turn:
                 self._prefetch_task = segment.prefetch or self._prefetch(text)
+        if self._turn_state:
+            self._turn_state.start(self._turn + 1, text if confirmed else None, continuation=self._unanswered)
         if confirmed:
             self._user_message_id = await self._persist(*self._accepted.popleft(), user=True)
             if not quiet:
@@ -1098,8 +1118,16 @@ class VoiceBridge:
             await self.sync_dialogue(force=True)
         if task is not None and not task.done():
             await asyncio.wait({task}, timeout=max(0, deadline - time.monotonic()))
+        refresh = None
+        if self._turn_state:
+            refresh = await self._turn_state.finish(turn, deadline - time.monotonic())
         async with self._lock:
             if self._closed or turn != self._turn:
+                return
+            if refresh:
+                self.stats.continuity(refresh)
+            if self._turn_state and self._turn_state.blocked.is_set():
+                self._unanswered = False
                 return
             if task is not None and task is self._prefetch_task:
                 if not task.done():
@@ -1123,6 +1151,8 @@ class VoiceBridge:
         await self._request_reply()
 
     async def _request_reply(self, *, with_memories: bool = True) -> None:
+        if self._turn_state and self._turn_state.blocked.is_set():
+            return
         result, self._prefetch_result = self._filtered(self._prefetch_result), None
         selected: list[str] = []
         if self._slot is not None and with_memories:
@@ -1146,6 +1176,8 @@ class VoiceBridge:
         create = response_create_event()
         self._create_event_id = create["event_id"]
         await self._send_provider(create)
+        if self._turn_state and self._turn_state.tone:
+            self.stats.continuity("tone_" + self._turn_state.tone)
         self._watch_reply_start(create["event_id"])
         if result and with_memories and not self._quiet_turn and self._slot is not None:
             self._credit_memories(self._prefetch_message_id, selected, result)
@@ -1173,6 +1205,10 @@ class VoiceBridge:
                 self._slot.mark_shown()
         if self._voice_hint:
             parts.append(self._voice_hint())
+        if self._turn_state and self._turn_state.note:
+            parts.append(self._turn_state.note)
+        if self._cancellation_cue:
+            parts.append(self._cancellation_cue)
         return "\n\n".join(part for part in parts if part)
 
     def _watch_reply_start(self, create_id: str) -> None:
@@ -1365,6 +1401,7 @@ class VoiceBridge:
             await self._guard_repeat(played.text)
             if played.use_as_topic:
                 self._last_assistant_text = played.text
+                self._prior_reply = played.text[-160:]
 
     def _take_playback(self) -> tuple[str, ...]:
         # Cancelled audio must also leave the provider conversation. Otherwise
@@ -1464,7 +1501,8 @@ class VoiceBridge:
                 try:
                     result = self._filtered(await self._tool_search)
                 except asyncio.CancelledError:
-                    if self._closed or asyncio.current_task().cancelling():
+                    owner = asyncio.current_task()
+                    if self._closed or (owner is not None and owner.cancelling()):
                         raise
                     # A newer turn no longer needs this lookup. Still close
                     # the provider's outstanding function call below.
@@ -1614,7 +1652,9 @@ class VoiceBridge:
 
 
 def _item_text(item: dict) -> str:
-    parts = item.get("content") if isinstance(item.get("content"), list) else []
+    parts = item.get("content")
+    if not isinstance(parts, list):
+        return ""
     for part in parts:
         if not isinstance(part, dict):
             continue

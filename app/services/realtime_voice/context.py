@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import datetime, timezone
 
 from app.db import db
@@ -21,6 +22,8 @@ from app.services.realtime_voice.instructions import (
     last_contact_line,
     persona_from_agent,
 )
+from app.services.realtime_voice.role_style import load_call_style
+from app.services.realtime_voice.turn_state import TurnState, load_state
 
 logger = logging.getLogger(__name__)
 
@@ -38,21 +41,39 @@ async def load_call_context(
     voice_hint: str = "",
     auto_emotion: bool = True,
     sync: DialogueSync | None = None,
+    turn_state: TurnState | None = None,
 ) -> tuple[PersonaFacts, str, list[dict[str, str]], str]:
     """Load everything needed to configure a voice session.
 
     Returns (persona, instructions_text, history_turns_list, greeting_cue).
     """
-    (
-        user_memories, ai_memories, recent,
-        dynamic, activity_history,
-    ) = await _gather_all(
-        agent=agent,
-        user_id=user_id,
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
+    initial, style = await asyncio.gather(
+        _gather_all(
+            agent=agent, user_id=user_id, workspace_id=workspace_id,
+            conversation_id=conversation_id,
+        ),
+        load_call_style(agent, user_id),
     )
-    persona = persona_from_agent(agent)
+    user_memories, ai_memories, recent, dynamic, activity_history = initial
+    zone = dynamic.patience_zone
+    dynamic = replace(
+        dynamic,
+        patience_zone=zone if zone not in {"medium", "low"} or zone in style.patience_zones else "",
+        ai_mood_text=dynamic.ai_mood_text if style.mood and auto_emotion else "",
+        intimacy_stage=dynamic.intimacy_stage if style.relationship else "",
+        relation_meta_line=dynamic.relation_meta_line if style.relationship else "",
+    )
+    if turn_state is not None:
+        turn_state.set_policy(
+            mood=style.mood, relationship=style.relationship, patience_zones=style.patience_zones,
+        )
+        turn_state.seed(dynamic)
+    if sync is not None:
+        sync.style_status = style.status
+        sync.habit_count = style.habit_count
+    persona = replace(
+        persona_from_agent(agent), managed_personality=style.personality, habits=style.habits,
+    )
     gap, was_call = _last_contact(recent)
     earlier, current = _split_sessions(recent)
     # Only the current session is replayed word for word; an earlier one
@@ -122,60 +143,16 @@ async def load_dynamic_context(
     crashing the call.
     """
     time_ctx = ""
-    intimacy_stage = ""
-    ai_mood_text = ""
-    patience_zone = "normal"
-    relation_meta_line = ""
-
     try:
         from app.services.time_domain.clock import build_time_context
         time_ctx = build_time_context()
     except Exception:
         logger.debug("[realtime-voice] time context unavailable")
 
-    try:
-        from app.services.relationship.intimacy import (
-            get_relationship_stage,
-            get_topic_intimacy,
-        )
-        if agent_id and user_id:
-            score = await get_topic_intimacy(agent_id, user_id)
-            intimacy_stage = get_relationship_stage(score)
-    except Exception:
-        logger.debug("[realtime-voice] intimacy unavailable")
-
-    try:
-        from app.services.relationship.ai_mood import format_ai_mood_text, load_ai_mood
-        mood = await load_ai_mood(conversation_id)
-        ai_mood_text = format_ai_mood_text(mood)
-    except Exception:
-        logger.debug("[realtime-voice] ai mood unavailable")
-
-    try:
-        from app.services.interaction.boundary import get_patience, get_patience_zone
-        if agent_id:
-            patience = await get_patience(agent_id, user_id)
-            patience_zone = get_patience_zone(patience)
-    except Exception:
-        logger.debug("[realtime-voice] patience unavailable")
-
-    try:
-        from app.services.relationship.relation_meta import (
-            format_relation_meta_line,
-            get_relation_meta,
-        )
-        meta = await get_relation_meta(conversation_id)
-        relation_meta_line = format_relation_meta_line(meta)
-    except Exception:
-        logger.debug("[realtime-voice] relation meta unavailable")
-
-    return DynamicContext(
-        time_context=time_ctx,
-        intimacy_stage=intimacy_stage,
-        ai_mood_text=ai_mood_text,
-        patience_zone=patience_zone,
-        relation_meta_line=relation_meta_line,
+    state = await load_state(
+        agent_id=agent_id, user_id=user_id, conversation_id=conversation_id,
     )
+    return replace(state, time_context=time_ctx)
 
 
 # ---------------------------------------------------------------------------

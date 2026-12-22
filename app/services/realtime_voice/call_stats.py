@@ -39,6 +39,14 @@ _COUNTERS = (
     "extraction_started", "extraction_ok", "extraction_failed", "extraction_retries",
     "extraction_noise", "extraction_disabled", "extraction_exhausted",
 )
+# Optional v2 extension. Older v2 sessions still have complete continuity
+# counters, but no persona selection and no measurements for delivery.
+_STYLE_COUNTERS = (
+    "persona_loaded", "persona_disabled", "persona_degraded", "habit_lines",
+    "state_refreshed", "state_late", "state_failed",
+    "tone_calm", "tone_bright", "tone_soft", "tone_steady", "tone_disabled",
+)
+_ALL_COUNTERS = _COUNTERS + _STYLE_COUNTERS
 _RECEIPT_GRACE_SECONDS = 15 * 60
 
 
@@ -87,10 +95,10 @@ class CallStats:
     def ensure_continuity(self) -> None:
         """Enable collection explicitly. Legacy rows and uninstrumented calls stay unknown."""
         if not self._continuity:
-            self._continuity = dict.fromkeys(_COUNTERS, 0)
+            self._continuity = dict.fromkeys(_ALL_COUNTERS, 0)
 
     def continuity(self, key: str, count: int = 1) -> None:
-        if key not in _COUNTERS or type(count) is not int or count < 0 or self._finished:
+        if key not in _ALL_COUNTERS or type(count) is not int or count < 0 or self._finished:
             return
         self.ensure_continuity()
         self._continuity[key] += count
@@ -237,6 +245,18 @@ def _injection(raw: Any) -> dict | None:
             "lines": _percentile_block(raw.get("lines"))}
 
 
+def _style(raw: dict) -> dict | None:
+    """A single recorded pickup is the marker for an instrumented call."""
+    counters = {}
+    for key in _STYLE_COUNTERS:
+        if (value := _count(raw.get(key))) is None:
+            return None
+        counters[key] = value
+    if counters["persona_loaded"] + counters["persona_disabled"] + counters["persona_degraded"] != 1:
+        return None
+    return counters
+
+
 def _continuity(raw: Any, ended_at: datetime | str, now: datetime) -> dict | None:
     # Missing or damaged telemetry is not an all-zero run. All v2 producers
     # record a complete set, and old recordings have no v2 block at all.
@@ -263,7 +283,8 @@ def _continuity(raw: Any, ended_at: datetime | str, now: datetime) -> dict | Non
         state = "retried" if counters["extraction_ok"] else "failed"
     else:
         state = "completed"
-    return {**counters, "extraction_state": state, "extraction_ms": _percentile_block(raw.get("extraction_ms"))}
+    return {**counters, "style": _style(raw), "extraction_state": state,
+            "extraction_ms": _percentile_block(raw.get("extraction_ms"))}
 
 
 _MAX_WINDOW_DAYS = 90

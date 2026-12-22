@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable
 
 from app.observability.events import EVT_REPLY_LLM, EVT_REPLY_SPLIT, EVT_REPLY_TIER
 from app.services.chat.intent_dispatcher import IntentResult, IntentType
+from app.services.chat.live_dialogue import cancellation_for_chat
 from app.services.chat.prompt_builder import fold_trailing_system
 from app.services.llm.models import convert_messages, get_chat_model, get_fallback_for
 from app.services.llm.resilience import (
@@ -252,6 +253,7 @@ async def generate_reply(
     pipe_fallback_fn: Callable[[str, int, int, int], list[str]],
     chat_messages: list[dict] | None = None,
     chat_messages_factory: Callable[[], Awaitable[list[dict]]] | None = None,
+    tier_expression_factory: Callable[[], Awaitable[str]] | None = None,
     reply_emotion_fn: Callable[[str], Awaitable[dict]] | None = None,
     reengagement_gap_seconds: float | None = None,
     force_main_prompt: bool = False,
@@ -352,7 +354,7 @@ async def generate_reply(
             diagnostics["historical_recall_required"] = True
         # Reuse the same managed identity/personality section as the main reply.
         # A name alone makes known age/job/city inaccessible on the tier path.
-        # This adds no business read or model call and respects admin disable.
+        # The optional expression sections share the main reply’s live reads.
         from app.services.chat.prompt_builder import _build_personality_section
 
         from app.services.chat.dialogue_context import render_dialogue
@@ -361,6 +363,8 @@ async def generate_reply(
             messages_dicts, exclude_ids=exclude_message_ids, purpose="tier"
         )
         context_text = dialogue.text
+        if cue := cancellation_for_chat(user_message, messages_dicts):
+            context_text += "\n【本轮衔接】" + cue
         if diagnostics is not None:
             diagnostics["dialogue_context"] = dialogue.metrics
         portrait_text = str(portrait) if portrait else "(未知)"
@@ -415,6 +419,8 @@ async def generate_reply(
                 if personality_section
                 else (getattr(agent, "name", "") or "")
             )
+            if personality_section and tier_expression_factory and (expression := await tier_expression_factory()):
+                base_params["personality_brief"] += "\n" + expression
             if (not l3_memories or historical_recall) and diagnostics is not None:
                 from app.services.time_domain.recall import answer_temporal_recall
 

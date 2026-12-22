@@ -30,6 +30,7 @@ from app.config import settings
 from app.db import db
 from app.redis_client import is_redis_healthy
 from app.services.interaction.boundary import get_patience, get_patience_zone
+from app.services.mbti import get_mbti
 from app.services.realtime_voice.billing import tokens_by_model
 from app.services.realtime_voice.bridge import MemoryResult, VoiceBridge
 from app.services.realtime_voice.context import load_call_context
@@ -62,6 +63,7 @@ from app.services.realtime_voice.provider import (
     connect_realtime,
     realtime_url,
 )
+from app.services.realtime_voice.turn_state import TurnState
 from app.services.runtime.ws_auth import (
     CHAT_PROTOCOL,
     SocketPrincipal,
@@ -77,6 +79,7 @@ from app.services.speech_output.voices import (
     get_agent_tts_settings,
     resolve_agent_tts_model,
 )
+from app.services.style import expression_quadrant
 
 logger = logging.getLogger(__name__)
 
@@ -239,10 +242,12 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
         try:
             model = await resolve_agent_tts_model()
             profile = await get_agent_tts_settings(str(conv.agent.id))
-            voice_hint = build_call_delivery_hint(
-                instruction=profile.instruction, rate=profile.rate,
-                enabled=profile.auto_emotion, scale=profile.emotion_scale,
-            )
+            delivery = {
+                "instruction": profile.instruction, "rate": profile.rate,
+                "enabled": profile.auto_emotion, "scale": profile.emotion_scale,
+            }
+            voice_hint = build_call_delivery_hint(**delivery)
+            turn_hint = build_call_delivery_hint(**delivery, compact=True)
         except LookupError:
             await _fail(websocket, "not_configured", "音色库没有可用音色")
             return
@@ -255,15 +260,26 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
             conversation_id, conv.userId, str(conv.agent.id), getattr(conv, "workspaceId", None),
             generation=getattr(conv, "executionGeneration", None),
         )
+        turn_state = TurnState(
+            conversation_id=conversation_id,
+            agent_id=str(conv.agent.id),
+            user_id=conv.userId,
+            auto_emotion=profile.auto_emotion,
+            emotion_scale=profile.emotion_scale,
+        )
         persona, instructions, history, greet_cue = await load_call_context(
             sync=sync,
+            turn_state=turn_state,
             agent=conv.agent,
             user_id=conv.userId,
             workspace_id=getattr(conv, "workspaceId", None),
             conversation_id=conversation_id,
             voice_hint=voice_hint,
-            auto_emotion=profile.auto_emotion and profile.emotion_scale > 0,
+            auto_emotion=turn_state.enabled,
         )
+        if turn_state.blocked.is_set():
+            await _fail(websocket, "agent_unavailable", "当前无法继续通话。")
+            return
         logger.info("[realtime-voice] using agent voice model=%s", model)
 
         async with connect_realtime(realtime_url(model), settings.dashscope_api_key.strip()) as raw:
@@ -290,12 +306,21 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 silence_ms=settings.dashscope_realtime_silence_ms,
             )
             stats.ensure_continuity()
+            style_status = getattr(sync, "style_status", None)
+            if style_status in ("loaded", "disabled", "degraded"):
+                stats.continuity("persona_" + style_status)
+            if style_status == "loaded":
+                turn_state.quadrant = expression_quadrant(get_mbti(conv.agent))
+            habit_count = getattr(sync, "habit_count", None)
+            if habit_count is not None:
+                stats.continuity("habit_lines", habit_count)
             voice_segments = sync.channels.count("realtime_voice")
             stats.continuity("history_voice", voice_segments)
             stats.continuity("history_text", len(sync.channels) - voice_segments)
             memory.stats = stats
             bridge = _bridge(
                 sync=sync,
+                turn_state=turn_state,
                 memory=memory,
                 sock=sock,
                 websocket=websocket,
@@ -305,7 +330,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 model=model,
                 instructions=instructions,
                 greet_cue=greet_cue,
-                voice_hint=voice_hint,
+                voice_hint=turn_hint,
                 output_volume=profile.volume,
                 initial_topic=_recent_topic(history),
                 earlier_replies=[t["text"] for t in history if t["role"] == "assistant"],
@@ -329,6 +354,7 @@ async def voice_websocket(websocket: WebSocket, conversation_id: str):
                 token=token,
                 desktop=desktop,
                 admin=admin,
+                blocked=turn_state.blocked,
             )
     except RealtimeSetupError as exc:
         logger.warning("[realtime-voice] setup failed: %s", exc)
@@ -463,6 +489,7 @@ def _bridge(
     initial_topic: str = "",
     memory: CallMemoryBuffer | None = None,
     sync: DialogueSync | None = None,
+    turn_state: TurnState | None = None,
     earlier_replies: list[str] | None = None,
     stats=None,
 ) -> VoiceBridge:
@@ -541,6 +568,7 @@ def _bridge(
     return VoiceBridge(
         send_provider=sock.send_event,
         sync=sync,
+        turn_state=turn_state,
         send_client=websocket.send_json,
         retrieve_memories=retrieve,
         record_usage=record_usage,
@@ -567,6 +595,7 @@ async def _run_pumps(
     *, websocket, sock, bridge, conversation_id: str, token: str,
     desktop: SocketPrincipal | None = None,
     admin: _AdminCall | None = None,
+    blocked: asyncio.Event | None = None,
 ) -> None:
     """Run client, provider, refresh and idle-timeout pumps concurrently."""
 
@@ -666,6 +695,9 @@ async def _run_pumps(
         authorization = asyncio.create_task(watch_admin(admin))
     if authorization:
         tasks.add(authorization)
+    unavailable = asyncio.create_task(blocked.wait()) if blocked is not None else None
+    if unavailable:
+        tasks.add(unavailable)
     done = set()
     try:
         done, _ = await asyncio.wait(tasks, timeout=max_seconds, return_when=asyncio.FIRST_COMPLETED)
@@ -691,6 +723,10 @@ async def _run_pumps(
         else:
             await _send(websocket, {"type": "error", "code": "voice_authorization_ended",
                                     "message": "语音授权已失效，请重新登录"})
+    elif unavailable in done:
+        await _send(websocket, {
+            "type": "error", "code": "agent_unavailable", "message": "当前无法继续通话。",
+        })
     elif stalled in done:
         await _send(websocket, {
             "type": "error", "code": "voice_stream_stalled",

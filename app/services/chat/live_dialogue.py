@@ -18,7 +18,7 @@ _CHANGE = re.compile(
     r"改(?:到|成|为|在|期到|去|了[，,]?|(?=周|星期|明天|后天|今天|下周))|换(?:成|到|去|在)|"
     r"更正(?:一下)?|说错了|最后定[在为的]?|现在定在|重新定[在为]?|其实是|"
     r"不再(?:喜欢|喝|吃|去|要)|不是.{1,26}?(?:而是|[，, ]+是)|不对[，, ]*|别叫我.{1,12}?(?:叫我|改叫)|"
-    r"以后(?:就)?叫我|(?:再也|现在|以后)不(?:喜欢|喝|吃|去|要)|(?:取消|不去)了"
+    r"以后(?:就)?叫我|(?:再也|现在|以后)不(?:喜欢|喝|吃|去|要)|(?:取消|不去|不参加)了"
 )
 _PAST = re.compile(r"原来|原先|原定|以前|之前|当时|上次|上周|去年|昨天|最初|过去|改[期口]前")
 _ASK = re.compile(r"哪|什么|几|怎么|谁|吗|呢|记[得不]|回忆|当初|说过|[?？]")
@@ -112,8 +112,78 @@ def _different_day(first: str, second: str) -> bool:
     return bool(a and b and a[0] != b[0])
 
 
+_CANCEL_QUESTION = re.compile(
+    r"(?P<statement>[^。！？!?\n]{0,100}?(?:不去了|取消了|不参加了))"
+    r"[。！!，,、；;\s]+(?P<question>[^。！？!?\n]{0,65}?"
+    r"(?:还(?:作数|算(?:数|话)|有效|用|要|照旧|继续)|怎么办|怎么算|是不是也取消)"
+    r"[^。！？!?\n]{0,30})(?:[？?]|吗|呢)[？?。]*$"
+)
+_UNCONFIRMED = re.compile(r"如果|假如|万一|要是|可能|要不要|会不会|假设|听说|比如|也许|打比方|是不是|没说|不是说|谁说|[「“‘]|(?:他|她|朋友)说")
+
+
+def _cancel_statement(text: str) -> str:
+    """A settled cancellation can be followed by a question about its consequences."""
+    if len(text) > 216:
+        return ""
+    match = _CANCEL_QUESTION.fullmatch(text.strip())
+    if not match or _UNCONFIRMED.search(match["statement"]) or "又改" in match["question"]:
+        return ""
+    return match["statement"]
+
+
+_SHARE = re.compile(
+    r"(?:等你|记得|到时候你|回来你|到那儿你|现场你).{0,12}?(?:发|拍|分享|传|录|给我看).{0,8}?(照片|视频|合影|花絮|游记|现场图)"
+)
+_SEPARATE = re.compile(r"以前|之前拍|昨天|上次|去年的|已经拍|别的|另外|不管|不去也|不用|别发|不等|我给你|提醒|闹钟|订单|外卖|快递|订阅|约车|航班|车票")
+
+
+_REFERENCE_ONLY = re.compile(
+    r"[。！!，,、；;\s]*(?:那|所以)?(?:咱们|我们|你|我)?(?:刚才|刚刚|刚)?(?:你|我们)?"
+    r"(?:说的?|约的?|说好[的了]?|约好[的了]?)?(?:那个|这件|那件)?(?:约定|安排|事儿?|话)?"
+    r"还(?:算数|作数|算话|有效)(?:吗|呢|么)?[？?。]*"
+)
+
+
+def cancellation_cue(text: str, last_reply: str = "") -> str:
+    """This turn only. Only a fixed vocabulary may enter the system note."""
+    statement = _cancel_statement(text)
+    if not statement:
+        return ""
+    # A pending offer to share something from the outing depends on attending.
+    # Never apply this to existing media or a separate arrangement.
+    share = _SHARE.search(last_reply[-160:])
+    if (share and not _SEPARATE.search(last_reply + text)
+            and _REFERENCE_ONLY.fullmatch(text.strip()[len(statement):])):
+        item = share[1]
+        return (
+            f"对方问的是你刚说的发{item}这件事。结论是这件事不再作数，这趟不用发{item}了。"
+            "用自己的话直接回答这个结论，别再提其他安排。"
+        )
+    return (
+        "对方已取消计划。根据刚才说的内容，依赖这个计划的事也就不用做了。"
+        "点明是哪件事，不推测还有别的约定。指代不明时简短确认。"
+    )
+
+
+def cancellation_for_chat(text: str, messages: list[dict]) -> str:
+    if not _cancel_statement(text):
+        return ""
+    for row in reversed(messages[-2:]):
+        if message_field(row, "role") == "assistant":
+            meta = message_field(row, "metadata") or {}
+            when = parse_time(message_field(row, "createdAt"))
+            if (not when or (datetime.now(UTC) - when).total_seconds() >= _GRACE_SECONDS
+                    or not isinstance(meta, dict)
+                    or any(meta.get(key) for key in ("interrupted", "human_takeover", "component_card", "memory_confirmation"))):
+                break
+            return cancellation_cue(text, str(message_field(row, "content") or "")[-160:])
+        if message_field(row, "content") != text:
+            break
+    return cancellation_cue(text)
+
+
 def revision(text: str, topic: str = "") -> Revision | None:
-    text = text[-480:].strip()
+    text = _cancel_statement(text) or text[-480:].strip()
     change = _CHANGE.search(text)
     if not change or _UNCERTAIN.search(text):
         return None
@@ -121,7 +191,7 @@ def revision(text: str, topic: str = "") -> Revision | None:
     old = _OLD.search(text)
     prior = old[1].strip(" ，,") if old else ""
     event = _EVENTS.search(text) or _EVENTS.search(topic)
-    if change[0] in ("取消了", "不去了") and event:
+    if change[0] in ("取消了", "不去了", "不参加了") and event:
         kind = "cancel"
         tail = text
     elif any(word in change[0] for word in ("不喜欢", "不再", "不喝", "不吃", "不要", "不去")):

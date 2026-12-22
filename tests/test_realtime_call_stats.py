@@ -164,6 +164,59 @@ def test_continuity_collection_has_closed_keys_and_distinguishes_zero():
     assert "unknown-payload" not in json.dumps(snapshot)
 
 
+def test_style_optional_extension_requires_a_complete_single_pickup_and_valid_counts():
+    stats = CallStats()
+    stats.continuity("history_text", 3)
+    snapshot = _summary(stats)["continuity"]
+    now = datetime.now(UTC)
+    legacy = {k: v for k, v in snapshot.items() if k not in cs._STYLE_COUNTERS}
+    observed = cs._continuity(legacy, now, now)
+    assert observed["history_text"] == 3 and observed["style"] is None
+    assert cs._continuity(snapshot, now, now) == observed
+    stats.continuity("persona_disabled")
+    stats.continuity("tone_other")
+    stats.continuity("state_failed", True)
+    active = _summary(stats)["continuity"]
+    active["tone_forged"] = "SECRET"
+    group = cs._continuity(active, now, now)["style"]
+    assert group == {**dict.fromkeys(cs._STYLE_COUNTERS, 0), "persona_disabled": 1}
+    for invalid in (None, "SECRET", False, -1, 2**31):
+        assert cs._continuity({**active, "tone_soft": invalid}, now, now) == observed
+    assert cs._continuity({**active, "persona_loaded": 1}, now, now) == observed
+    del active["state_late"]
+    assert cs._continuity(active, now, now) == observed
+
+
+async def test_style_counters_reach_admin_http_only_for_the_selected_user(
+    calls_db, world, auth_header,
+):
+    _database, conv, space, user = calls_db
+    admin_id = world[-1]
+    stats = CallStats(platform="macos")
+    measured = {
+        "persona_degraded": 1, "habit_lines": 2,
+        "state_refreshed": 2, "state_failed": 1, "state_late": 1,
+        "tone_calm": 2, "tone_bright": 1, "tone_soft": 1, "tone_steady": 1,
+    }
+    for key, count in measured.items():
+        stats.continuity(key, count)
+    stats.continuity("persona_SECRET")
+    stats.extraction_done()
+    await cs.persist(stats, _summary(stats), user_id=user, workspace_id=space,
+                     conversation_id=conv, agent_id="agent")
+    app = FastAPI()
+    app.include_router(admin.router)
+    path = "/admin-api/realtime-calls/baseline"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        headers = auth_header(admin_id, "admin")
+        assert (await client.get(path, headers=auth_header(user, "admin"))).status_code == 403
+        assert not (await client.get(path, headers=headers, params={"user_id": admin_id})).json()["calls"]
+        response = await client.get(path, headers=headers, params={"user_id": user})
+    assert response.status_code == 200 and "SECRET" not in response.text
+    [call] = response.json()["calls"]
+    assert call["continuity"]["style"] == {**dict.fromkeys(cs._STYLE_COUNTERS, 0), **measured}
+
+
 @pytest.mark.parametrize("events, expected", [
     ([], "not_run"),
     (["started"], "incomplete"),
@@ -197,6 +250,8 @@ async def test_late_extraction_receipt_is_scoped_idempotent_and_preserves_call_s
     other.ensure_continuity()
     s = CallStats(platform=platform, model="synthetic")
     s.reply_note(2)
+    s.continuity("persona_loaded")
+    s.continuity("tone_disabled", 2)
     s.continuity("sync_media")
     s.continuity("extraction_started")
     for stats in (other, s):
@@ -218,6 +273,10 @@ async def test_late_extraction_receipt_is_scoped_idempotent_and_preserves_call_s
     newest, untouched = result["calls"]
     assert newest["platform"] == platform and newest["injection"]["replies_with_memories"] == 1
     assert newest["continuity"]["extraction_state"] == "completed"
+    style = newest["continuity"]["style"]
+    assert style == before["calls"][0]["continuity"]["style"]
+    assert style["persona_loaded"] == 1 and style["tone_disabled"] == 2
+    assert untouched["continuity"]["style"] is None
     assert newest["continuity"]["extraction_noise"] == 2 and newest["continuity"]["sync_media"] == 1
     assert result["baseline"]["injected"]["n"] == 1
     assert untouched["continuity"]["extraction_state"] == "pending"
