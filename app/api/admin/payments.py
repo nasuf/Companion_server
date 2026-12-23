@@ -8,8 +8,10 @@ from app.models.iap import (
     AdminIapSubscriptionItem,
     AdminIapTransactionItem,
     AdminRechargeList,
+    AdminRevenueSummary,
     AdminVipMemberList,
 )
+from app.services.payments import revenue as payments_revenue
 from app.services.payments import admin as payments_admin
 
 router = APIRouter(
@@ -91,3 +93,9 @@ async def list_recharges(
     return await payments_admin.list_recharges(
         q=q, status=status, environment=environment, limit=limit, offset=offset
     )
+
+
+@router.get("/revenue", response_model=AdminRevenueSummary)
+async def revenue_summary():
+    """微信 / 支付宝 / Apple 三渠道的毛收入、退款与净额汇总。"""
+    return await payments_revenue.revenue_summary()

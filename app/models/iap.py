@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -160,3 +160,41 @@ class AdminRechargeList(BaseModel):
     total: int
     total_tickets: int
     distinct_users: int
+
+
+class AdminRevenueChannel(BaseModel):
+    channel: str
+    paid_orders: int
+    gross_yuan: float
+    refunded_yuan: float
+    net_yuan: float
+    vip_orders: int
+    ticket_orders: int
+    missing_price_orders: int
+    currencies: dict[str, float] = Field(default_factory=dict)
+    notes: list[str] = Field(default_factory=list)
+
+
+class AdminRevenueDailyPoint(BaseModel):
+    date: str
+    wechat: dict[str, Any]
+    alipay: dict[str, Any]
+    apple: dict[str, Any]
+
+
+class AdminRevenueProduct(BaseModel):
+    channel: str
+    product_id: str
+    product_title: str
+    type: str
+    gross_yuan: float
+    net_yuan: float
+    orders: int
+
+
+class AdminRevenueSummary(BaseModel):
+    generated_at: str
+    channels: list[AdminRevenueChannel]
+    combined: dict[str, Any]
+    daily: list[AdminRevenueDailyPoint]
+    products: list[AdminRevenueProduct]

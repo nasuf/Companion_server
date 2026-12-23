@@ -92,7 +92,13 @@ async def list_orders(
         SELECT COUNT(*)::int AS total,
                COUNT(*) FILTER (WHERE o.status = 'granted')::int AS granted_count,
                COALESCE(SUM(o.paid_amount_fen) FILTER (WHERE o.status = 'granted'), 0)::int
-                   AS paid_amount_fen_total
+                   AS paid_amount_fen_total,
+               -- 收入口径：退款成功后订单从 granted 变成 refunded，两者都算收过的钱。
+               COALESCE(SUM(COALESCE(o.paid_amount_fen, o.amount_fen))
+                        FILTER (WHERE o.status IN ('granted', 'refunded')), 0)::int
+                   AS gross_fen_total,
+               COALESCE(SUM(o.refunded_fen) FILTER (WHERE o.status IN ('granted', 'refunded')), 0)::int
+                   AS refunded_fen_total
         FROM alipay_orders o
         LEFT JOIN users u ON u.id = o.user_id
         {_FILTERS}
@@ -135,6 +141,10 @@ async def list_orders(
         "total": int(_field(summary, "total") or 0),
         "granted_count": int(_field(summary, "granted_count") or 0),
         "paid_amount_fen_total": int(_field(summary, "paid_amount_fen_total") or 0),
+        "gross_fen_total": int(_field(summary, "gross_fen_total") or 0),
+        "refunded_fen_total": int(_field(summary, "refunded_fen_total") or 0),
+        "net_amount_fen_total": int(_field(summary, "gross_fen_total") or 0)
+            - int(_field(summary, "refunded_fen_total") or 0),
     }
 
 

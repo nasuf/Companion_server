@@ -66,6 +66,9 @@ class AdminAlipayOrderList(BaseModel):
     total: int
     granted_count: int
     paid_amount_fen_total: int
+    gross_fen_total: int = 0
+    refunded_fen_total: int = 0
+    net_amount_fen_total: int = 0
 
 
 class AdminAlipayRefundRequest(BaseModel):
